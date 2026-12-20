@@ -1,18 +1,29 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
+  ClipboardCopy,
   Copy,
   Paperclip,
   Pencil,
   Play,
   RotateCcw,
   Save,
+  Search,
   Trash2,
+  WrapText,
   X,
 } from "lucide-react";
 import type { FileContent, Proposal } from "../types/workspace";
 import { formatBytes, getStatusBadgeStyle } from "../utils/statusStyles";
+import {
+  TOKEN_COLOR_VAR,
+  detectLanguage,
+  tokenizeLine,
+  type HighlightLanguage,
+} from "../utils/syntaxHighlight";
 import { MediaPreview } from "./MediaPreview";
 
 interface DiffViewerProps {
@@ -34,6 +45,7 @@ interface DiffViewerProps {
 
 const SHORTCUTS = [
   { key: "⌘K", label: "Filter" },
+  { key: "⌘F", label: "Find in file" },
   { key: "⌘B", label: "Sidebar" },
   { key: "⌘J", label: "Switch tab" },
   { key: "⌘S", label: "Save" },
@@ -64,6 +76,73 @@ function BreadcrumbPath({ path }: { path: string }) {
   );
 }
 
+function renderTextWithQueryHighlight(
+  text: string,
+  queryLower: string,
+  isCurrentMatchLine: boolean,
+) {
+  if (!queryLower) return text;
+  const lower = text.toLowerCase();
+  if (!lower.includes(queryLower)) return text;
+
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  let idx = lower.indexOf(queryLower, cursor);
+  while (idx !== -1) {
+    if (idx > cursor) nodes.push(text.slice(cursor, idx));
+    nodes.push(
+      <mark
+        key={`${idx}-${cursor}`}
+        style={{
+          backgroundColor: isCurrentMatchLine ? "var(--match-active-bg)" : "var(--match-bg)",
+          color: "inherit",
+        }}
+        className="rounded-xs px-0"
+      >
+        {text.slice(idx, idx + queryLower.length)}
+      </mark>,
+    );
+    cursor = idx + queryLower.length;
+    idx = lower.indexOf(queryLower, cursor);
+  }
+  if (cursor < text.length) nodes.push(text.slice(cursor));
+  return nodes;
+}
+
+function HighlightedCodeLine({
+  line,
+  lang,
+  queryLower,
+  isCurrentMatchLine,
+}: {
+  line: string;
+  lang: HighlightLanguage;
+  queryLower: string;
+  isCurrentMatchLine: boolean;
+}) {
+  const tokens = useMemo(() => tokenizeLine(line, lang), [line, lang]);
+  return (
+    <>
+      {tokens.map((tok, i) => {
+        const colorVar = TOKEN_COLOR_VAR[tok.type];
+        const content = renderTextWithQueryHighlight(tok.text, queryLower, isCurrentMatchLine);
+        if (!colorVar) {
+          return <span key={i}>{content}</span>;
+        }
+        return (
+          <span
+            key={i}
+            style={{ color: colorVar }}
+            className={tok.type === "comment" ? "italic" : undefined}
+          >
+            {content}
+          </span>
+        );
+      })}
+    </>
+  );
+}
+
 export function DiffViewer({
   projectId,
   activeFile,
@@ -84,12 +163,47 @@ export function DiffViewer({
   const [editState, setEditState] = useState<{ key: string; draft: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [wrapLines, setWrapLines] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map());
 
   const editing = editState !== null && editState.key === fileKey;
   const draft = editing ? editState.draft : (activeFile?.content ?? "");
   const isDirty = editing && activeFile !== null && draft !== activeFile.content;
   const confirmingDelete = confirmDeleteKey === fileKey && fileKey !== "";
+
+  const langMeta = useMemo(
+    () => detectLanguage(activeProposal?.file_path || activeFile?.path || ""),
+    [activeFile?.path, activeProposal?.file_path],
+  );
+
+  const fileContent = activeFile?.content ?? "";
+  const codeLines = useMemo(
+    () => (fileContent ? fileContent.split("\n") : []),
+    [fileContent],
+  );
+
+  const queryLower = searchOpen ? searchQuery.trim().toLowerCase() : "";
+
+  const matchedLineIndices = useMemo(() => {
+    if (!queryLower || editing || activeProposal) return [];
+    const hits: number[] = [];
+    for (let i = 0; i < codeLines.length; i += 1) {
+      if (codeLines[i].toLowerCase().includes(queryLower)) hits.push(i);
+    }
+    return hits;
+  }, [activeProposal, codeLines, editing, queryLower]);
+
+  const safeMatchIdx =
+    matchedLineIndices.length > 0 ? activeMatchIdx % matchedLineIndices.length : 0;
+  const activeMatchedLine =
+    matchedLineIndices.length > 0 ? matchedLineIndices[safeMatchIdx] : -1;
 
   const diffStats = useMemo(() => {
     if (!activeProposal) return { adds: 0, dels: 0 };
@@ -106,6 +220,19 @@ export function DiffViewer({
     onDirtyChange?.(isDirty);
   }, [isDirty, onDirtyChange]);
 
+  useEffect(() => {
+    if (activeMatchedLine >= 0) {
+      const el = lineRefs.current.get(activeMatchedLine);
+      el?.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }, [activeMatchedLine]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    searchInputRef.current?.focus();
+    searchInputRef.current?.select();
+  }, [searchOpen]);
+
   const handleSave = useCallback(async () => {
     if (!activeFile || !onSaveFile || saving || !isDirty) return;
     setSaving(true);
@@ -120,22 +247,46 @@ export function DiffViewer({
   }, [activeFile, draft, isDirty, onError, onSaveFile, saving]);
 
   useEffect(() => {
-    if (!editing) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      if (editing && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         void handleSave();
+      } else if (
+        !editing &&
+        !activeProposal &&
+        activeFile &&
+        activeFile.kind !== "image" &&
+        activeFile.kind !== "pdf" &&
+        activeFile.kind !== "binary" &&
+        (e.metaKey || e.ctrlKey) &&
+        e.key.toLowerCase() === "f"
+      ) {
+        e.preventDefault();
+        setSearchOpen(true);
+        searchInputRef.current?.focus();
+      } else if (searchOpen && e.key === "Escape") {
+        setSearchOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [editing, handleSave]);
+  }, [activeFile, activeProposal, editing, handleSave, searchOpen]);
 
   const handleCopyPath = async (p: string) => {
     try {
       await navigator.clipboard.writeText(p);
       setCopiedPath(true);
       setTimeout(() => setCopiedPath(false), 1400);
+    } catch {
+      // Clipboard may be unavailable
+    }
+  };
+
+  const handleCopyCode = async (content: string) => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1400);
     } catch {
       // Clipboard may be unavailable
     }
@@ -152,6 +303,20 @@ export function DiffViewer({
     }
   };
 
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key !== "Tab") return;
+    e.preventDefault();
+    const target = e.currentTarget;
+    const start = target.selectionStart;
+    const end = target.selectionEnd;
+    const next = `${draft.slice(0, start)}  ${draft.slice(end)}`;
+    setEditState({ key: fileKey, draft: next });
+    requestAnimationFrame(() => {
+      target.selectionStart = start + 2;
+      target.selectionEnd = start + 2;
+    });
+  };
+
   if (activeProposal) {
     const lines = (activeProposal.diff_text || "").split("\n");
     return (
@@ -160,6 +325,9 @@ export function DiffViewer({
           <div className="min-w-0">
             <div className="flex items-center gap-2.5 flex-wrap">
               <BreadcrumbPath path={activeProposal.file_path} />
+              <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-secondary)]">
+                {langMeta.label}
+              </span>
               <span
                 style={getStatusBadgeStyle(activeProposal.status)}
                 className="rounded-full border px-2 py-0.5 text-xs font-medium capitalize"
@@ -178,6 +346,19 @@ export function DiffViewer({
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setWrapLines((v) => !v)}
+              aria-label="Toggle word wrap"
+              title="Toggle word wrap"
+              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
+                wrapLines
+                  ? "border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]"
+                  : "border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <WrapText className="h-4 w-4" />
+            </button>
             {activeProposal.status === "pending" && (
               <>
                 <button
@@ -234,22 +415,42 @@ export function DiffViewer({
           </div>
         )}
 
-        <div className="flex-1 overflow-auto bg-[var(--bg-code)] p-4 font-mono text-[13.5px] leading-6">
+        <div className="flex-1 overflow-auto bg-[var(--bg-code)] py-3 font-mono text-[13.5px] leading-6">
           {lines.map((line, i) => {
+            const isAdd = line.startsWith("+") && !line.startsWith("+++");
+            const isDel = line.startsWith("-") && !line.startsWith("---");
+            const isHunk = line.startsWith("@@");
+            const isMeta = line.startsWith("+++") || line.startsWith("---");
             let style: React.CSSProperties = { color: "var(--text-secondary)" };
-            if (line.startsWith("+") && !line.startsWith("+++")) {
+            if (isAdd) {
               style = { backgroundColor: "var(--diff-add-bg)", color: "var(--diff-add-text)" };
-            } else if (line.startsWith("-") && !line.startsWith("---")) {
+            } else if (isDel) {
               style = { backgroundColor: "var(--diff-del-bg)", color: "var(--diff-del-text)" };
-            } else if (line.startsWith("@@")) {
+            } else if (isHunk) {
               style = { backgroundColor: "var(--diff-hunk-bg)", color: "var(--diff-hunk-text)" };
             }
+            const showSyntax = !isAdd && !isDel && !isHunk && !isMeta && line.startsWith(" ");
             return (
-              <div key={i} style={style} className="flex whitespace-pre px-2 rounded-sm">
-                <span className="w-11 shrink-0 select-none pr-4 text-right tabular-nums opacity-60">
+              <div
+                key={i}
+                style={style}
+                className={`flex px-4 ${wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre"}`}
+              >
+                <span className="w-11 shrink-0 select-none border-r border-[var(--border-subtle)] pr-3 mr-4 text-right text-xs leading-6 tabular-nums opacity-60">
                   {i + 1}
                 </span>
-                <span>{line || " "}</span>
+                <span className="min-w-0 flex-1">
+                  {showSyntax ? (
+                    <HighlightedCodeLine
+                      line={line}
+                      lang={langMeta.id}
+                      queryLower=""
+                      isCurrentMatchLine={false}
+                    />
+                  ) : (
+                    line || " "
+                  )}
+                </span>
               </div>
             );
           })}
@@ -363,12 +564,14 @@ export function DiffViewer({
     </button>
   ) : null;
 
-  const codeLines = activeFile.content.split("\n");
   return (
     <div className="flex h-full flex-col bg-[var(--bg-canvas)]">
       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-2.5">
         <div className="flex items-center gap-2 min-w-0">
           <BreadcrumbPath path={activeFile.path} />
+          <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-secondary)] shrink-0">
+            {langMeta.label}
+          </span>
           {copyPathButton}
           {isDirty && (
             <span
@@ -383,10 +586,53 @@ export function DiffViewer({
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <span className="text-xs text-[var(--text-muted)] pr-1 tabular-nums">
+        <div className="flex items-center gap-1.5 shrink-0">
+          <span className="hidden sm:inline text-xs text-[var(--text-muted)] pr-1.5 tabular-nums">
             {activeFile.total_lines} lines · {formatBytes(activeFile.size)}
           </span>
+          {!editing && (
+            <>
+              <button
+                type="button"
+                onClick={() => setSearchOpen((v) => !v)}
+                aria-label="Find in file"
+                title="Find in file (Cmd+F / Ctrl+F)"
+                className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+                  searchOpen
+                    ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                    : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Search className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setWrapLines((v) => !v)}
+                aria-label="Toggle word wrap"
+                title="Toggle word wrap"
+                className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+                  wrapLines
+                    ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                    : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <WrapText className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyCode(activeFile.content)}
+                aria-label="Copy file content"
+                title="Copy code"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                {copiedCode ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <ClipboardCopy className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </>
+          )}
           {!editing && contextToggleButton}
           {onSaveFile && !editing && (
             <button
@@ -419,24 +665,123 @@ export function DiffViewer({
         </div>
       </div>
 
+      {!editing && searchOpen && (
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-panel)] px-5 py-2">
+          <div className="flex flex-1 items-center gap-2 min-w-0">
+            <Search className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setActiveMatchIdx(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && matchedLineIndices.length > 0) {
+                  e.preventDefault();
+                  setActiveMatchIdx((prev) =>
+                    e.shiftKey
+                      ? (prev - 1 + matchedLineIndices.length) % matchedLineIndices.length
+                      : (prev + 1) % matchedLineIndices.length,
+                  );
+                } else if (e.key === "Escape") {
+                  setSearchOpen(false);
+                }
+              }}
+              placeholder="Find in file..."
+              aria-label="Find text in file"
+              className="flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none min-w-0"
+            />
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {queryLower && (
+              <span className="text-xs text-[var(--text-muted)] tabular-nums pr-1">
+                {matchedLineIndices.length > 0
+                  ? `${safeMatchIdx + 1} / ${matchedLineIndices.length}`
+                  : "0 results"}
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={matchedLineIndices.length === 0}
+              onClick={() =>
+                setActiveMatchIdx(
+                  (prev) => (prev - 1 + matchedLineIndices.length) % matchedLineIndices.length,
+                )
+              }
+              aria-label="Previous match"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            >
+              <ChevronUp className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={matchedLineIndices.length === 0}
+              onClick={() =>
+                setActiveMatchIdx((prev) => (prev + 1) % matchedLineIndices.length)
+              }
+              aria-label="Next match"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSearchOpen(false)}
+              aria-label="Close find bar"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {editing ? (
         <textarea
           value={draft}
           onChange={(e) => setEditState({ key: fileKey, draft: e.target.value })}
+          onKeyDown={handleEditorKeyDown}
           spellCheck={false}
           aria-label={`Edit ${activeFile.path}`}
           className="flex-1 w-full resize-none bg-[var(--bg-code)] p-5 font-mono text-[13.5px] leading-6 text-[var(--text-primary)] outline-none"
         />
       ) : (
-        <div className="flex-1 overflow-auto bg-[var(--bg-code)] p-4 font-mono text-[13.5px] leading-6">
-          {codeLines.map((line, i) => (
-            <div key={i} className="flex whitespace-pre rounded-sm hover:bg-[var(--bg-hover)]">
-              <span className="w-11 shrink-0 select-none pr-4 text-right text-[var(--text-muted)] tabular-nums">
-                {i + 1}
-              </span>
-              <span className="text-[var(--text-primary)]">{line || " "}</span>
-            </div>
-          ))}
+        <div className="flex-1 overflow-auto bg-[var(--bg-code)] py-3 font-mono text-[13.5px] leading-6">
+          {codeLines.map((line, i) => {
+            const isMatchedLine = queryLower !== "" && line.toLowerCase().includes(queryLower);
+            const isCurrentMatch = i === activeMatchedLine;
+            return (
+              <div
+                key={i}
+                ref={(el) => {
+                  if (el) lineRefs.current.set(i, el);
+                  else lineRefs.current.delete(i);
+                }}
+                style={
+                  isCurrentMatch
+                    ? { backgroundColor: "var(--accent-soft)" }
+                    : undefined
+                }
+                className={`flex px-4 transition-colors hover:bg-[var(--bg-hover)] ${
+                  wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre"
+                }`}
+              >
+                <span className="w-11 shrink-0 select-none border-r border-[var(--border-subtle)] pr-3 mr-4 text-right text-xs leading-6 text-[var(--text-muted)] tabular-nums">
+                  {i + 1}
+                </span>
+                <span className="min-w-0 flex-1 text-[var(--text-primary)]">
+                  <HighlightedCodeLine
+                    line={line}
+                    lang={langMeta.id}
+                    queryLower={isMatchedLine ? queryLower : ""}
+                    isCurrentMatchLine={isCurrentMatch}
+                  />
+                </span>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
