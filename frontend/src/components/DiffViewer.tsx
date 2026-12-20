@@ -480,7 +480,7 @@ export function DiffViewer({
               Proposal applied. Run verification:
             </span>
             <div className="flex items-center gap-1.5">
-              {(["pytest", "npm_build", "npm_lint", "git_status"] as const).map((key) => (
+              {(["npm_install", "npm_build", "npm_lint", "pytest", "git_status"] as const).map((key) => (
                 <button
                   key={key}
                   disabled={busy}
@@ -537,7 +537,7 @@ export function DiffViewer({
                       style={style}
                       className={`flex flex-1 min-w-0 px-3 ${
                         side === "left" ? "border-r border-[var(--border-subtle)]" : ""
-                      } ${wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre overflow-x-hidden"}`}
+                      } ${wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre overflow-x-auto"}`}
                     >
                       <span className="w-10 shrink-0 select-none pr-2 mr-2 border-r border-[var(--border-subtle)] text-right text-xs leading-6 tabular-nums opacity-60">
                         {cell.lineNum ?? ""}
