@@ -106,7 +106,7 @@ def _generate_with_retry(
                     if cand and cand.content and cand.content.parts:
                         for part in cand.content.parts:
                             collected_parts.append(part)
-                            if getattr(part, "text", None):
+                            if getattr(part, "text", None) and not getattr(part, "thought", False):
                                 text_chunks.append(part.text)
                     chunk_calls = getattr(chunk, "function_calls", None) or []
                     if chunk_calls:
@@ -184,6 +184,9 @@ def run_agent_stream(
     total_out = 0
     tool_log: list[dict[str, Any]] = []
     final_text_parts: list[str] = []
+    last_text_chunks: list[str] = []
+    prev_call_sig: tuple[tuple[str, str], ...] | None = None
+    stopped_reason: str | None = None
 
     try:
         for turn in range(1, max_turns + 1):
@@ -199,6 +202,8 @@ def run_agent_stream(
                 return
 
             history.append(model_content)
+            if text_chunks:
+                last_text_chunks = [c for c in text_chunks if c]
 
             if not fn_calls:
                 for delta in text_chunks:
@@ -206,6 +211,19 @@ def run_agent_stream(
                         final_text_parts.append(delta)
                         yield _sse("text", {"delta": delta})
                 break
+
+            call_sig = tuple(
+                (call.name, json.dumps(dict(call.args or {}), sort_keys=True, ensure_ascii=False))
+                for call in fn_calls
+            )
+            if prev_call_sig is not None and call_sig == prev_call_sig:
+                stopped_reason = "repeated_tool_calls"
+                yield _sse(
+                    "status",
+                    {"message": "Detected repeated tool calls; summarizing results..."},
+                )
+                break
+            prev_call_sig = call_sig
 
             fn_response_parts: list[types.Part] = []
             for call in fn_calls:
@@ -231,7 +249,33 @@ def run_agent_stream(
 
             history.append(types.Content(role="user", parts=fn_response_parts))
         else:
+            stopped_reason = "max_turns"
             yield _sse("status", {"message": f"Reached max_turns limit ({max_turns})."})
+
+        if not "".join(final_text_parts).strip() and last_text_chunks:
+            for delta in last_text_chunks:
+                final_text_parts.append(delta)
+                yield _sse("text", {"delta": delta})
+
+        if not "".join(final_text_parts).strip():
+            if stopped_reason == "max_turns":
+                fallback = (
+                    f"Reached the max_turns limit ({max_turns}) after {len(tool_log)} tool call(s) "
+                    "without a final text reply. Try a more specific prompt or switch to a stronger model."
+                )
+            elif stopped_reason == "repeated_tool_calls":
+                fallback = (
+                    f"Stopped early after repeated identical tool calls ({len(tool_log)} total) "
+                    "without a final text reply. Try specifying the target file or switching models."
+                )
+            elif tool_log:
+                fallback = (
+                    f"Completed {len(tool_log)} tool call(s), but the model did not return a text summary."
+                )
+            else:
+                fallback = "Gemini returned an empty response with no text output."
+            final_text_parts.append(fallback)
+            yield _sse("text", {"delta": fallback})
 
         final_text = "".join(final_text_parts)
         msg_id = _save_message(

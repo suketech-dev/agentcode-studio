@@ -45,6 +45,29 @@ const STARTER_PROMPTS = [
   "Suggest unit tests for the most critical logic",
 ];
 
+interface SavedToolCall {
+  name: string;
+  args: Record<string, unknown>;
+  has_error?: boolean;
+}
+
+function parseSavedToolCalls(raw?: string | null): SavedToolCall[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
+      .map((item) => ({
+        name: String(item.name || "tool"),
+        args: (item.args && typeof item.args === "object" ? item.args : {}) as Record<string, unknown>,
+        has_error: Boolean(item.has_error),
+      }));
+  } catch {
+    return [];
+  }
+}
+
 function summarizeToolArgs(args: Record<string, unknown>): string {
   const entries = Object.entries(args)
     .filter(([, v]) => v !== undefined && v !== null && v !== "")
@@ -220,28 +243,63 @@ export function ChatPanel({
               </div>
             )}
 
-            {messages.map((m) => (
-              <div
-                key={m.id}
-                className={
-                  m.role === "user"
-                    ? "ml-auto w-fit max-w-[85%] rounded-2xl bg-[var(--bg-elevated)] px-4 py-2.5 text-sm leading-relaxed text-[var(--text-primary)]"
-                    : "space-y-1.5 text-sm leading-relaxed text-[var(--text-primary)]"
-                }
-              >
-                {m.role === "model" && (
-                  <div className="text-xs font-medium text-[var(--text-secondary)]">Gemini</div>
-                )}
-                <div className="whitespace-pre-wrap">
-                  {m.role === "model" ? <MessageContent content={m.content} /> : m.content}
-                </div>
-                {(m.input_tokens || m.output_tokens) ? (
-                  <div className="pt-1 text-xs font-mono text-[var(--text-muted)] tabular-nums">
-                    {m.input_tokens ?? 0} in · {m.output_tokens ?? 0} out
+            {messages.map((m) => {
+              const savedTools = m.role === "model" ? parseSavedToolCalls(m.tool_calls_json) : [];
+              const isEmptyModel = m.role === "model" && !m.content.trim();
+              return (
+                <div
+                  key={m.id}
+                  className={
+                    m.role === "user"
+                      ? "ml-auto w-fit max-w-[85%] rounded-2xl bg-[var(--bg-elevated)] px-4 py-2.5 text-sm leading-relaxed text-[var(--text-primary)]"
+                      : "space-y-1.5 text-sm leading-relaxed text-[var(--text-primary)]"
+                  }
+                >
+                  {m.role === "model" && (
+                    <div className="text-xs font-medium text-[var(--text-secondary)]">Gemini</div>
+                  )}
+                  {savedTools.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 py-0.5">
+                      {savedTools.map((t, idx) => {
+                        const summary = summarizeToolArgs(t.args);
+                        return (
+                          <span
+                            key={idx}
+                            className={`inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                              t.has_error
+                                ? "border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+                            }`}
+                          >
+                            <Wrench className="h-3 w-3 shrink-0" />
+                            <span className="shrink-0 font-medium">{t.name}</span>
+                            {summary && <span className="truncate opacity-80">({summary})</span>}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div className="whitespace-pre-wrap">
+                    {m.role === "model" ? (
+                      isEmptyModel ? (
+                        <span className="italic text-[var(--text-muted)]">
+                          No text response returned.
+                        </span>
+                      ) : (
+                        <MessageContent content={m.content} />
+                      )
+                    ) : (
+                      m.content
+                    )}
                   </div>
-                ) : null}
-              </div>
-            ))}
+                  {(m.input_tokens || m.output_tokens) ? (
+                    <div className="pt-1 text-xs font-mono text-[var(--text-muted)] tabular-nums">
+                      {m.input_tokens ?? 0} in · {m.output_tokens ?? 0} out
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
 
             {streaming && (
               <div role="status" aria-live="polite" className="space-y-2.5 text-sm">
