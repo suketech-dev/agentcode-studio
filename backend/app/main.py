@@ -45,7 +45,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Agentcode Studio API", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="Agentcode Studio API", version="2.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

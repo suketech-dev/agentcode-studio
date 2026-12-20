@@ -4,6 +4,7 @@ import { api } from "./api/client";
 import { ChatPanel, type PanelTab } from "./components/ChatPanel";
 import { DiffViewer } from "./components/DiffViewer";
 import { EditorTabs } from "./components/EditorTabs";
+import { CommandPaletteModal, type PaletteAction } from "./components/CommandPaletteModal";
 import { ProjectSearchModal } from "./components/ProjectSearchModal";
 import { FileTree } from "./components/FileTree";
 import { StatusBar } from "./components/StatusBar";
@@ -55,6 +56,7 @@ export default function App() {
   const [openFiles, setOpenFiles] = useState<FileContent[]>([]);
   const [dirtyPaths, setDirtyPaths] = useState<Set<string>>(() => new Set());
   const [showProjectSearch, setShowProjectSearch] = useState(false);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [jumpToLine, setJumpToLine] = useState<{ path: string; line: number; nonce: number } | null>(null);
   const [fileDirty, setFileDirty] = useState(false);
   const [contextFiles, setContextFiles] = useState<string[]>([]);
@@ -196,6 +198,9 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         setShowProjectSearch(true);
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setShowCommandPalette(true);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -869,6 +874,111 @@ export default function App() {
         model={model}
         theme={theme}
         onOpenTab={setPanelTab}
+      />
+
+      <CommandPaletteModal
+        open={showCommandPalette}
+        onClose={() => setShowCommandPalette(false)}
+        actions={[
+          {
+            id: "search-project",
+            label: "Search Across Project",
+            group: "Search",
+            shortcut: "⌘⇧F",
+            disabled: !activeProject,
+            onRun: () => setShowProjectSearch(true),
+          },
+          {
+            id: "new-file",
+            label: "Create New File",
+            group: "File",
+            disabled: !activeProject,
+            onRun: () => {
+              setNewFilePath("");
+              setNewFileError(null);
+              setShowNewFileModal(true);
+            },
+          },
+          {
+            id: "open-project",
+            label: "Open / Register Project",
+            group: "Project",
+            onRun: () => void openProjectModal(),
+          },
+          {
+            id: "new-session",
+            label: "New Chat Session",
+            group: "Session",
+            disabled: !activeProject,
+            onRun: openCreateSessionModal,
+          },
+          {
+            id: "settings",
+            label: "Project Settings",
+            group: "Project",
+            disabled: !activeProject,
+            onRun: openSettingsModal,
+          },
+          {
+            id: "toggle-sidebar",
+            label: "Toggle File Sidebar",
+            group: "View",
+            shortcut: "⌘B",
+            onRun: () => setShowSidebar((v) => !v),
+          },
+          {
+            id: "toggle-theme",
+            label: theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme",
+            group: "Appearance",
+            onRun: toggleTheme,
+          },
+          {
+            id: "tab-chat",
+            label: "Show Chat Tab",
+            group: "Panel",
+            onRun: () => setPanelTab("chat"),
+          },
+          {
+            id: "tab-changes",
+            label: "Show Changes Tab",
+            group: "Panel",
+            onRun: () => setPanelTab("changes"),
+          },
+          {
+            id: "tab-commands",
+            label: "Show Commands Tab",
+            group: "Panel",
+            onRun: () => setPanelTab("commands"),
+          },
+          {
+            id: "verify-pytest",
+            label: "Run pytest",
+            group: "Verify",
+            disabled: !session,
+            onRun: () => void handleQuickVerify("pytest"),
+          },
+          {
+            id: "verify-build",
+            label: "Run npm_build",
+            group: "Verify",
+            disabled: !session,
+            onRun: () => void handleQuickVerify("npm_build"),
+          },
+          {
+            id: "verify-lint",
+            label: "Run npm_lint",
+            group: "Verify",
+            disabled: !session,
+            onRun: () => void handleQuickVerify("npm_lint"),
+          },
+          {
+            id: "verify-git",
+            label: "Run git_status",
+            group: "Verify",
+            disabled: !session,
+            onRun: () => void handleQuickVerify("git_status"),
+          },
+        ] satisfies PaletteAction[]}
       />
 
       <ProjectSearchModal
