@@ -1,12 +1,19 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
+  AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   ExternalLink,
   Monitor,
   RotateCw,
   Smartphone,
+  Sparkles,
   Tablet,
+  Terminal,
+  Trash2,
 } from "lucide-react";
 import {
   TOKEN_COLOR_VAR,
@@ -333,16 +340,90 @@ function MarkdownPreview({ content }: { content: string }) {
   );
 }
 
+interface ConsoleEntry {
+  id: number;
+  level: "log" | "warn" | "error";
+  message: string;
+}
+
+const CONSOLE_SHIM = `<script>(function(){
+  if(window.__acConsoleShim) return;
+  window.__acConsoleShim = true;
+  function send(level, args){
+    try{
+      var msg = args.map(function(a){
+        if(a instanceof Error) return a.stack || a.message || String(a);
+        if(typeof a === "object" && a !== null){
+          try{ return JSON.stringify(a); }catch(_){ return String(a); }
+        }
+        return String(a);
+      }).join(" ");
+      parent.postMessage({ source: "agentcode-preview-console", level: level, message: msg.slice(0, 1200) }, "*");
+    }catch(_){}
+  }
+  ["log","warn","error"].forEach(function(lvl){
+    var orig = console[lvl];
+    console[lvl] = function(){
+      send(lvl, Array.prototype.slice.call(arguments));
+      if(typeof orig === "function") return orig.apply(console, arguments);
+    };
+  });
+  window.addEventListener("error", function(ev){
+    var loc = ev.lineno ? " (line " + ev.lineno + ")" : "";
+    send("error", [String(ev.message || "Script error") + loc]);
+  });
+  window.addEventListener("unhandledrejection", function(ev){
+    send("error", ["Unhandled promise rejection:", ev.reason]);
+  });
+})();</script>`;
+
+function injectConsoleShim(html: string): string {
+  if (/<head[^>]*>/i.test(html)) {
+    return html.replace(/<head[^>]*>/i, (m) => `${m}${CONSOLE_SHIM}`);
+  }
+  return `${CONSOLE_SHIM}${html}`;
+}
+
 interface LivePreviewProps {
   kind: Exclude<PreviewKind, null>;
   content: string;
   filePath: string;
+  onFixWithAI?: (filePath: string, errors: string[]) => void;
 }
 
-export function LivePreview({ kind, content, filePath }: LivePreviewProps) {
+export function LivePreview({ kind, content, filePath, onFixWithAI }: LivePreviewProps) {
   const [viewport, setViewport] = useState<ViewportMode>("desktop");
   const [reloadNonce, setReloadNonce] = useState(0);
   const [svgDarkBg, setSvgDarkBg] = useState(true);
+  const [logs, setLogs] = useState<ConsoleEntry[]>([]);
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const nextLogId = useRef(1);
+
+  useEffect(() => {
+    if (kind !== "html") return;
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== iframeRef.current?.contentWindow) return;
+      const payload = event.data as { source?: string; level?: string; message?: string } | null;
+      if (!payload || payload.source !== "agentcode-preview-console") return;
+      const level =
+        payload.level === "error" || payload.level === "warn" ? payload.level : "log";
+      const message = String(payload.message ?? "");
+      setLogs((prev) => {
+        const entry: ConsoleEntry = { id: nextLogId.current++, level, message };
+        const next = prev.length >= 100 ? [...prev.slice(-99), entry] : [...prev, entry];
+        return next;
+      });
+      if (level === "error") {
+        setConsoleOpen(true);
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [kind]);
+
+  const errorCount = logs.filter((l) => l.level === "error").length;
+  const warnCount = logs.filter((l) => l.level === "warn").length;
 
   const openInNewTab = () => {
     const mime = kind === "svg" ? "image/svg+xml" : "text/html";
@@ -366,12 +447,12 @@ export function LivePreview({ kind, content, filePath }: LivePreviewProps) {
     );
   }
 
-  const svgDoc =
+  const srcDoc =
     kind === "svg"
       ? `<!doctype html><html><head><style>html,body{margin:0;height:100%;display:flex;align-items:center;justify-content:center;background:${
           svgDarkBg ? "#121316" : "#f8f9fb"
         };}svg{max-width:92%;max-height:92%;height:auto;}</style></head><body>${content}</body></html>`
-      : content;
+      : injectConsoleShim(content);
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-panel)]">
@@ -417,7 +498,10 @@ export function LivePreview({ kind, content, filePath }: LivePreviewProps) {
           )}
           <button
             type="button"
-            onClick={() => setReloadNonce((n) => n + 1)}
+            onClick={() => {
+              setLogs([]);
+              setReloadNonce((n) => n + 1);
+            }}
             title="Reload preview"
             aria-label="Reload preview"
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -436,7 +520,7 @@ export function LivePreview({ kind, content, filePath }: LivePreviewProps) {
         </div>
       </div>
 
-      <div className="flex flex-1 items-stretch justify-center overflow-auto bg-[var(--bg-code)] p-3">
+      <div className="flex flex-1 min-h-0 items-stretch justify-center overflow-auto bg-[var(--bg-code)] p-3">
         <div
           style={{ width: VIEWPORT_WIDTH[viewport], maxWidth: "100%" }}
           className={`flex flex-1 overflow-hidden bg-white transition-all duration-200 ${
@@ -446,14 +530,99 @@ export function LivePreview({ kind, content, filePath }: LivePreviewProps) {
           }`}
         >
           <iframe
+            ref={iframeRef}
             key={`${filePath}-${reloadNonce}-${kind === "svg" ? String(svgDarkBg) : ""}`}
             title={`Preview ${filePath}`}
-            srcDoc={svgDoc}
+            srcDoc={srcDoc}
             sandbox="allow-scripts allow-forms allow-modals"
             className="h-full w-full border-0"
           />
         </div>
       </div>
+
+      {kind === "html" && (
+        <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-panel)]">
+          <div className="flex h-8 items-center justify-between gap-2 px-3 text-xs">
+            <button
+              type="button"
+              onClick={() => setConsoleOpen((v) => !v)}
+              className="flex items-center gap-2 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              <Terminal className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span className="font-medium">Console</span>
+              {errorCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--danger-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--danger-text)] tabular-nums">
+                  <AlertCircle className="h-3 w-3" /> {errorCount}
+                </span>
+              )}
+              {warnCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--warning-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--warning-text)] tabular-nums">
+                  <AlertTriangle className="h-3 w-3" /> {warnCount}
+                </span>
+              )}
+              {consoleOpen ? (
+                <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              )}
+            </button>
+
+            <div className="flex items-center gap-1.5">
+              {onFixWithAI && errorCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const errs = logs
+                      .filter((l) => l.level === "error")
+                      .slice(-8)
+                      .map((l) => l.message);
+                    onFixWithAI(filePath, errs);
+                  }}
+                  className="flex h-6 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <Sparkles className="h-3 w-3 text-amber-400" />
+                  Fix with AI
+                </button>
+              )}
+              {logs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setLogs([])}
+                  title="Clear console"
+                  aria-label="Clear console"
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {consoleOpen && (
+            <div className="max-h-36 overflow-y-auto border-t border-[var(--border-subtle)] bg-[var(--bg-code)] px-3 py-2 font-mono text-xs leading-5">
+              {logs.length === 0 ? (
+                <div className="text-[var(--text-muted)]">No console output yet.</div>
+              ) : (
+                logs.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className={`border-b border-[var(--border-subtle)] py-1 last:border-b-0 whitespace-pre-wrap break-words ${
+                      entry.level === "error"
+                        ? "text-[var(--danger-text)]"
+                        : entry.level === "warn"
+                          ? "text-[var(--warning-text)]"
+                          : "text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    <span className="mr-2 uppercase text-[10px] opacity-70">{entry.level}</span>
+                    {entry.message}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

@@ -44,6 +44,7 @@ interface DiffViewerProps {
   onSaveFile?: (path: string, content: string, expectedSha?: string) => Promise<void>;
   onDeleteFile?: (path: string) => Promise<void>;
   onQuickVerify?: (commandKey: string) => void;
+  onFixPreviewError?: (filePath: string, errors: string[]) => void;
   onDirtyChange?: (dirty: boolean) => void;
   onDirtyPathsChange?: (paths: Set<string>) => void;
   jumpToLine?: { path: string; line: number; nonce: number } | null;
@@ -163,6 +164,7 @@ export function DiffViewer({
   onSaveFile,
   onDeleteFile,
   onQuickVerify,
+  onFixPreviewError,
   onDirtyChange,
   onDirtyPathsChange,
   jumpToLine,
@@ -1002,6 +1004,7 @@ export function DiffViewer({
               kind={previewKind}
               content={editing ? draft : activeFile.content}
               filePath={activeFile.path}
+              onFixWithAI={onFixPreviewError}
             />
           </div>
         )}

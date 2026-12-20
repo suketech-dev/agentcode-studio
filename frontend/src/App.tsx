@@ -811,6 +811,12 @@ export default function App() {
                   onSaveFile={handleSaveFile}
                   onDeleteFile={handleDeleteFile}
                   onQuickVerify={(key) => void handleQuickVerify(key)}
+                  onFixPreviewError={(filePath, errors) => {
+                    const summary = errors.join("\n");
+                    const prompt = `Runtime errors appeared in the live preview of \`${filePath}\`:\n\n\`\`\`\n${summary}\n\`\`\`\n\nPlease diagnose and propose a fix for \`${filePath}\`.`;
+                    setPanelTab("chat");
+                    handleSend(prompt);
+                  }}
                   onDirtyChange={setFileDirty}
                   onDirtyPathsChange={setDirtyPaths}
                   jumpToLine={jumpToLine}
