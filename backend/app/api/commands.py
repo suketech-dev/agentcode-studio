@@ -18,6 +18,15 @@ from app.utils import new_id, now_iso
 router = APIRouter(prefix="/api", tags=["commands"])
 
 COMMAND_TIMEOUT_SEC = 30
+COMMAND_TIMEOUTS: dict[str, int] = {
+    "git_status": 30,
+    "git_diff": 30,
+    "pytest": 120,
+    "npm_test": 120,
+    "npm_lint": 120,
+    "npm_build": 240,
+    "npm_install": 240,
+}
 
 _COMMAND_LOCKS_GUARD = threading.Lock()
 _RUNNING_COMMANDS: set[str] = set()
@@ -88,13 +97,14 @@ def _execute_approved_command(command_id: str) -> dict[str, Any]:
     except CommandNotAllowedError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
+    timeout_sec = COMMAND_TIMEOUTS.get(row["command_key"], COMMAND_TIMEOUT_SEC)
     try:
         proc = subprocess.run(
             argv,
             cwd=str(project_root),
             capture_output=True,
             text=True,
-            timeout=COMMAND_TIMEOUT_SEC,
+            timeout=timeout_sec,
             shell=False,
         )
         exit_code = proc.returncode
@@ -103,7 +113,7 @@ def _execute_approved_command(command_id: str) -> dict[str, Any]:
     except subprocess.TimeoutExpired:
         exit_code = -1
         stdout = ""
-        stderr = f"Command timed out after {COMMAND_TIMEOUT_SEC} seconds."
+        stderr = f"Command timed out after {timeout_sec} seconds."
     except FileNotFoundError as exc:
         exit_code = -1
         stdout = ""
