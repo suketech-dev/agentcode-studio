@@ -27,7 +27,7 @@ class ChatStreamRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     context_files: list[str] = Field(default_factory=list)
     model: str | None = None
-    max_turns: int = Field(default=DEFAULT_MAX_TURNS, ge=1, le=12)
+    max_turns: int = Field(default=DEFAULT_MAX_TURNS, ge=1, le=16)
 
 
 @router.get("/models")

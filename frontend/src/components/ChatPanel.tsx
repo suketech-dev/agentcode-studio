@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  ChevronDown,
+  ChevronRight,
   FileDiff,
   Play,
   Square,
@@ -66,6 +68,58 @@ function parseSavedToolCalls(raw?: string | null): SavedToolCall[] {
   } catch {
     return [];
   }
+}
+
+function SavedToolsGroup({ tools }: { tools: SavedToolCall[] }) {
+  const [expanded, setExpanded] = useState(false);
+  const errorCount = tools.filter((t) => t.has_error).length;
+
+  return (
+    <div className="py-0.5">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+      >
+        {expanded ? (
+          <ChevronDown className="h-3 w-3 shrink-0" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0" />
+        )}
+        <Wrench className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+        <span>
+          Used {tools.length} {tools.length === 1 ? "tool" : "tools"}
+        </span>
+        {errorCount > 0 && (
+          <span className="rounded bg-[var(--danger-bg)] px-1 font-medium text-[var(--danger-text)]">
+            {errorCount} err
+          </span>
+        )}
+      </button>
+      {expanded && (
+        <div className="mt-1.5 flex flex-wrap gap-1.5">
+          {tools.map((t, idx) => {
+            const summary = summarizeToolArgs(t.args);
+            return (
+              <span
+                key={idx}
+                className={`inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                  t.has_error
+                    ? "border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)]"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+                }`}
+              >
+                <Wrench className="h-3 w-3 shrink-0" />
+                <span className="shrink-0 font-medium">{t.name}</span>
+                {summary && <span className="truncate opacity-80">({summary})</span>}
+              </span>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function summarizeToolArgs(args: Record<string, unknown>): string {
@@ -258,27 +312,7 @@ export function ChatPanel({
                   {m.role === "model" && (
                     <div className="text-xs font-medium text-[var(--text-secondary)]">Gemini</div>
                   )}
-                  {savedTools.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 py-0.5">
-                      {savedTools.map((t, idx) => {
-                        const summary = summarizeToolArgs(t.args);
-                        return (
-                          <span
-                            key={idx}
-                            className={`inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
-                              t.has_error
-                                ? "border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)]"
-                                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
-                            }`}
-                          >
-                            <Wrench className="h-3 w-3 shrink-0" />
-                            <span className="shrink-0 font-medium">{t.name}</span>
-                            {summary && <span className="truncate opacity-80">({summary})</span>}
-                          </span>
-                        );
-                      })}
-                    </div>
-                  )}
+                  {savedTools.length > 0 && <SavedToolsGroup tools={savedTools} />}
                   <div className="whitespace-pre-wrap">
                     {m.role === "model" ? (
                       isEmptyModel ? (

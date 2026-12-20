@@ -15,16 +15,24 @@ from app.utils import new_id, now_iso
 
 logger = logging.getLogger("gemini_workspace.runner")
 
-DEFAULT_MAX_TURNS = 8
+DEFAULT_MAX_TURNS = 12
 MAX_TRANSIENT_RETRIES = 2
 TRANSIENT_MARKERS = ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "temporarily unavailable")
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are a careful coding agent inside a local workspace. "
     "Inspect files with list_files, search_files, and read_file before suggesting changes. "
+    "Batch independent read-only tool calls in the same turn instead of inspecting one file per turn. "
     "Always use propose_edit when modifying or creating code so the user can review the diff first. "
     "When verification is helpful, call run_command with an allowlisted key so the user can approve it. "
-    "Reply concisely in the user's language."
+    "Once you have enough context, answer directly and concisely in the user's language."
+)
+
+WRAP_UP_PROMPT = (
+    "You reached the tool-call limit. Do not call any more tools. "
+    "Using only the tool results already gathered in this conversation, answer the user's request "
+    "clearly and concisely in the user's language. Summarize what you found, any key issues, "
+    "and the concrete next steps."
 )
 
 
@@ -251,6 +259,28 @@ def run_agent_stream(
         else:
             stopped_reason = "max_turns"
             yield _sse("status", {"message": f"Reached max_turns limit ({max_turns})."})
+
+        if not "".join(final_text_parts).strip() and stopped_reason in ("max_turns", "repeated_tool_calls"):
+            yield _sse("status", {"message": "Summarizing findings..."})
+            try:
+                wrap_history = history + [
+                    types.Content(role="user", parts=[types.Part.from_text(text=WRAP_UP_PROMPT)])
+                ]
+                wrap_config = types.GenerateContentConfig(
+                    system_instruction=system_prompt.strip() or DEFAULT_SYSTEM_PROMPT,
+                    temperature=0.2,
+                )
+                wrap_chunks, _, _, wrap_in, wrap_out = _generate_with_retry(
+                    client, model_name, wrap_history, wrap_config
+                )
+                total_in += wrap_in
+                total_out += wrap_out
+                for delta in wrap_chunks:
+                    if delta:
+                        final_text_parts.append(delta)
+                        yield _sse("text", {"delta": delta})
+            except Exception as wrap_exc:
+                logger.warning("Wrap-up summary call failed for session %s: %s", session_id, wrap_exc)
 
         if not "".join(final_text_parts).strip() and last_text_chunks:
             for delta in last_text_chunks:
