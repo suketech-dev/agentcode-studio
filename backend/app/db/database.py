@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS projects (
     name TEXT NOT NULL,
     root_path TEXT NOT NULL UNIQUE,
     system_prompt TEXT DEFAULT '',
-    default_model TEXT DEFAULT 'gemini-2.5-flash',
+    default_model TEXT DEFAULT 'gemini-3.5-flash-lite',
     created_at TEXT NOT NULL
 );
 

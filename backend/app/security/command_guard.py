@@ -1,5 +1,4 @@
 from pathlib import Path
-from typing import Any
 
 COMMAND_ALLOWLIST: dict[str, list[str]] = {
     "git_status": ["git", "status", "--short"],
@@ -7,6 +6,7 @@ COMMAND_ALLOWLIST: dict[str, list[str]] = {
     "pytest": ["python3", "-m", "pytest", "-v"],
     "npm_test": ["npm", "test"],
     "npm_build": ["npm", "run", "build"],
+    "npm_lint": ["npm", "run", "lint"],
 }
 
 MAX_OUTPUT_CHARS = 16000
@@ -24,9 +24,13 @@ def resolve_command(command_key: str, project_root: Path) -> list[str]:
         )
     cmd = list(COMMAND_ALLOWLIST[command_key])
     if command_key == "pytest":
-        venv_python = project_root / ".venv" / "bin" / "python"
-        if venv_python.exists():
-            cmd[0] = str(venv_python)
+        for candidate in (
+            project_root / ".venv" / "bin" / "python",
+            project_root / "backend" / ".venv" / "bin" / "python",
+        ):
+            if candidate.exists():
+                cmd[0] = str(candidate)
+                break
     return cmd
 
 

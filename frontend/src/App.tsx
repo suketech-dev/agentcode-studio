@@ -1,27 +1,55 @@
-import { useEffect, useState } from "react";
-import { MessageSquarePlus, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { FilePlus, FolderOpen, X } from "lucide-react";
 import { api } from "./api/client";
 import { ChatPanel, type PanelTab } from "./components/ChatPanel";
 import { DiffViewer } from "./components/DiffViewer";
 import { FileTree } from "./components/FileTree";
+import { StatusBar } from "./components/StatusBar";
+import { WorkspaceHeader } from "./components/WorkspaceHeader";
+import {
+  NewFileModal,
+  ProjectModal,
+  SessionModal,
+  SettingsModal,
+} from "./components/WorkspaceModals";
+import { useAgentStream } from "./hooks/useAgentStream";
+import { useResizablePanel } from "./hooks/useResizablePanel";
+import { useTheme } from "./hooks/useTheme";
 import type {
   CommandRequest,
   FileContent,
+  HealthStatus,
   Message,
   Project,
   Proposal,
   Session,
-  ToolActivity,
   TreeNode,
 } from "./types/workspace";
 
+const FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"];
+
 export default function App() {
+  const { theme, toggleTheme } = useTheme();
+  const {
+    width: chatWidth,
+    resizing: resizingChat,
+    startResize: startChatResize,
+  } = useResizablePanel({
+    storageKey: "gemini-workspace-chat-width",
+    defaultWidth: 440,
+    minWidth: 360,
+    maxWidth: 720,
+  });
+
+  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [models, setModels] = useState<string[]>(FALLBACK_MODELS);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [showSidebar, setShowSidebar] = useState(true);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [activeFile, setActiveFile] = useState<FileContent | null>(null);
+  const [fileDirty, setFileDirty] = useState(false);
   const [contextFiles, setContextFiles] = useState<string[]>([]);
 
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -32,65 +60,41 @@ export default function App() {
   const [activeProposal, setActiveProposal] = useState<Proposal | null>(null);
   const [panelTab, setPanelTab] = useState<PanelTab>("chat");
 
-  const [model, setModel] = useState("gemini-2.5-flash");
-  const [streaming, setStreaming] = useState(false);
-  const [statusText, setStatusText] = useState("");
-  const [streamBuffer, setStreamBuffer] = useState("");
-  const [toolActivities, setToolActivities] = useState<ToolActivity[]>([]);
+  const [model, setModel] = useState("gemini-3.5-flash-lite");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; kind: "success" | "error" | "info" } | null>(null);
+
+  const activeProposalIdRef = useRef<string | null>(null);
 
   const [showProjectModal, setShowProjectModal] = useState(false);
   const [newProjectPath, setNewProjectPath] = useState("");
   const [newProjectName, setNewProjectName] = useState("");
   const [projectModalError, setProjectModalError] = useState<string | null>(null);
 
-  const [showSessionModal, setShowSessionModal] = useState(false);
-  const [newSessionTitle, setNewSessionTitle] = useState("");
+  const [sessionModalMode, setSessionModalMode] = useState<"create" | "rename" | null>(null);
+  const [sessionModalTitle, setSessionModalTitle] = useState("");
   const [sessionModalError, setSessionModalError] = useState<string | null>(null);
 
-  const loadProjects = async () => {
-    try {
-      const list = await api.listProjects();
-      setProjects(list);
-      if (list.length > 0 && !activeProject) {
-        setActiveProject(list[0]);
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load projects");
-    }
-  };
+  const [showNewFileModal, setShowNewFileModal] = useState(false);
+  const [newFilePath, setNewFilePath] = useState("");
+  const [newFileError, setNewFileError] = useState<string | null>(null);
+
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [settingsName, setSettingsName] = useState("");
+  const [settingsModel, setSettingsModel] = useState("gemini-3.5-flash-lite");
+  const [settingsPrompt, setSettingsPrompt] = useState("");
+  const [settingsError, setSettingsError] = useState<string | null>(null);
 
   useEffect(() => {
-    loadProjects();
+    activeProposalIdRef.current = activeProposal?.id ?? null;
+  }, [activeProposal]);
+
+  const showToast = useCallback((message: string, kind: "success" | "error" | "info" = "info") => {
+    setToast({ message, kind });
   }, []);
 
-  useEffect(() => {
-    if (!activeProject) return;
-    setError(null);
-    setSelectedPath(null);
-    setActiveFile(null);
-    setActiveProposal(null);
-    setContextFiles([]);
-    setMessages([]);
-    setProposals([]);
-    setCommands([]);
-    setPanelTab("chat");
-
-    api.getTree(activeProject.id).then((res) => setTree(res.tree)).catch((e) => setError(e.message));
-    api.listSessions(activeProject.id).then(async (list) => {
-      if (list.length > 0) {
-        setSessions(list);
-        setSession(list[0]);
-      } else {
-        const created = await api.createSession(activeProject.id, "Main Session");
-        setSessions([created]);
-        setSession(created);
-      }
-    }).catch((e) => setError(e.message));
-  }, [activeProject?.id]);
-
-  const refreshSession = async (sessionId: string) => {
+  const refreshSession = useCallback(async (sessionId: string) => {
     const [msgs, props, cmds] = await Promise.all([
       api.getMessages(sessionId),
       api.getProposals(sessionId),
@@ -99,26 +103,190 @@ export default function App() {
     setMessages(msgs);
     setProposals(props);
     setCommands(cmds);
-    if (activeProposal) {
-      const updated = props.find((p) => p.id === activeProposal.id);
-      if (updated) setActiveProposal(updated);
+    const openProposalId = activeProposalIdRef.current;
+    if (openProposalId) {
+      const updated = props.find((p) => p.id === openProposalId) ?? null;
+      setActiveProposal(updated);
     }
-  };
+  }, []);
+
+  const {
+    streaming,
+    statusText,
+    streamBuffer,
+    toolActivities,
+    sendPrompt,
+    stopStream,
+  } = useAgentStream({
+    onOptimisticMessage: (msg) => setMessages((prev) => [...prev, msg]),
+    onProposal: (p) => setActiveProposal(p),
+    onCommandRequest: (cmd) =>
+      setCommands((prev) => [cmd, ...prev.filter((item) => item.id !== cmd.id)]),
+    onRefreshSession: refreshSession,
+    onError: setError,
+    onToast: showToast,
+  });
 
   useEffect(() => {
-    if (!session) return;
-    setMessages([]);
-    setProposals([]);
-    setCommands([]);
-    setActiveProposal(null);
-    refreshSession(session.id).catch((e) => setError(e.message));
-  }, [session?.id]);
+    let cancelled = false;
+    const bootstrap = async () => {
+      try {
+        const [healthRes, modelsRes, list] = await Promise.all([
+          api.getHealth().catch(() => null),
+          api.listModels().catch(() => null),
+          api.listProjects(),
+        ]);
+        if (cancelled) return;
+        if (healthRes) setHealth(healthRes);
+        if (modelsRes?.models?.length) {
+          setModels(modelsRes.models);
+          setModel(modelsRes.default);
+        }
+        setProjects(list);
+        if (list.length > 0) setActiveProject(list[0]);
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load workspace");
+      }
+    };
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const openProjectModal = () => {
-    setNewProjectPath("");
-    setNewProjectName("");
-    setProjectModalError(null);
-    setShowProjectModal(true);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowProjectModal(false);
+        setSessionModalMode(null);
+        setShowNewFileModal(false);
+        setShowSettingsModal(false);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setShowSidebar((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowSidebar(true);
+        setTimeout(() => {
+          const el = document.querySelector<HTMLInputElement>('[data-file-filter="true"]');
+          el?.focus();
+          el?.select();
+        }, 30);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        setPanelTab((prev) =>
+          prev === "chat" ? "changes" : prev === "changes" ? "commands" : "chat"
+        );
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const activeProjectId = activeProject?.id ?? null;
+  const activeProjectDefaultModel = activeProject?.default_model ?? null;
+
+  useEffect(() => {
+    if (!activeProjectId) return;
+    let cancelled = false;
+    const loadProjectData = async () => {
+      setError(null);
+      setSelectedPath(null);
+      setActiveFile(null);
+      setActiveProposal(null);
+      setFileDirty(false);
+      setContextFiles([]);
+      setMessages([]);
+      setProposals([]);
+      setCommands([]);
+      setPanelTab("chat");
+      if (activeProjectDefaultModel) setModel(activeProjectDefaultModel);
+
+      try {
+        const [treeRes, sessList] = await Promise.all([
+          api.getTree(activeProjectId),
+          api.listSessions(activeProjectId),
+        ]);
+        if (cancelled) return;
+        setTree(treeRes.tree);
+        if (sessList.length > 0) {
+          setSessions(sessList);
+          setSession(sessList[0]);
+        } else {
+          const created = await api.createSession(activeProjectId, "Main Session");
+          if (cancelled) return;
+          setSessions([created]);
+          setSession(created);
+        }
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load project data");
+      }
+    };
+    void loadProjectData();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId, activeProjectDefaultModel]);
+
+  const activeSessionId = session?.id ?? null;
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    let cancelled = false;
+    const loadSession = async () => {
+      setMessages([]);
+      setProposals([]);
+      setCommands([]);
+      setActiveProposal(null);
+      try {
+        await refreshSession(activeSessionId);
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load session");
+      }
+    };
+    void loadSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSessionId, refreshSession]);
+
+  const selectProject = (proj: Project | null) => {
+    if (fileDirty && !window.confirm("You have unsaved file edits. Discard them and switch projects?")) {
+      return;
+    }
+    setActiveProject(proj);
+  };
+
+  const openProjectModal = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const picked = await api.pickFolder();
+      if (picked.canceled || !picked.path) return;
+      const trimmedPath = picked.path.trim();
+      const existing = projects.find((p) => p.root_path === trimmedPath);
+      if (existing) {
+        setActiveProject(existing);
+        return;
+      }
+      const name = trimmedPath.split("/").filter(Boolean).pop() || "Project";
+      const created = await api.createProject(name, trimmedPath);
+      setProjects((prev) => [created, ...prev]);
+      setActiveProject(created);
+      showToast(`Opened ${created.name}`, "success");
+    } catch (err) {
+      setProjectModalError(err instanceof Error ? err.message : "Failed to open folder");
+      setShowProjectModal(true);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const submitAddProject = async (e: React.FormEvent) => {
@@ -136,6 +304,9 @@ export default function App() {
       setProjects((prev) => [created, ...prev]);
       setActiveProject(created);
       setShowProjectModal(false);
+      setNewProjectPath("");
+      setNewProjectName("");
+      showToast(`Opened ${created.name}`, "success");
     } catch (err) {
       setProjectModalError(err instanceof Error ? err.message : "Failed to register project");
     } finally {
@@ -143,17 +314,24 @@ export default function App() {
     }
   };
 
-  const openSessionModal = () => {
+  const openCreateSessionModal = () => {
     if (!activeProject || streaming) return;
-    setNewSessionTitle(`Session ${sessions.length + 1}`);
+    setSessionModalTitle(`Session ${sessions.length + 1}`);
     setSessionModalError(null);
-    setShowSessionModal(true);
+    setSessionModalMode("create");
   };
 
-  const submitNewSession = async (e: React.FormEvent) => {
+  const openRenameSessionModal = () => {
+    if (!session || streaming) return;
+    setSessionModalTitle(session.title);
+    setSessionModalError(null);
+    setSessionModalMode("rename");
+  };
+
+  const submitSessionModal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeProject) return;
-    const trimmedTitle = newSessionTitle.trim();
+    if (!activeProject || !sessionModalMode) return;
+    const trimmedTitle = sessionModalTitle.trim();
     if (!trimmedTitle) {
       setSessionModalError("Please enter a session title.");
       return;
@@ -161,14 +339,46 @@ export default function App() {
     setBusy(true);
     setSessionModalError(null);
     try {
-      const created = await api.createSession(activeProject.id, trimmedTitle);
-      setSessions((prev) => [created, ...prev]);
-      setSession(created);
-      setActiveProposal(null);
-      setPanelTab("chat");
-      setShowSessionModal(false);
+      if (sessionModalMode === "create") {
+        const created = await api.createSession(activeProject.id, trimmedTitle);
+        setSessions((prev) => [created, ...prev]);
+        setSession(created);
+        setActiveProposal(null);
+        setPanelTab("chat");
+        showToast("Session created", "success");
+      } else if (session) {
+        const updated = await api.updateSession(session.id, trimmedTitle);
+        setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        setSession(updated);
+        showToast("Session renamed", "success");
+      }
+      setSessionModalMode(null);
     } catch (err) {
-      setSessionModalError(err instanceof Error ? err.message : "Failed to create session");
+      setSessionModalError(err instanceof Error ? err.message : "Failed to update session");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteSession = async () => {
+    if (!activeProject || !session || streaming || busy) return;
+    if (!window.confirm(`Delete session "${session.title}" and its chat history?`)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deleteSession(session.id);
+      const remaining = sessions.filter((s) => s.id !== session.id);
+      if (remaining.length > 0) {
+        setSessions(remaining);
+        setSession(remaining[0]);
+      } else {
+        const fresh = await api.createSession(activeProject.id, "Main Session");
+        setSessions([fresh]);
+        setSession(fresh);
+      }
+      showToast("Session deleted", "info");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to delete session");
     } finally {
       setBusy(false);
     }
@@ -176,6 +386,9 @@ export default function App() {
 
   const handleSelectFile = async (path: string) => {
     if (!activeProject) return;
+    if (fileDirty && selectedPath !== path) {
+      if (!window.confirm("You have unsaved edits. Discard them and open another file?")) return;
+    }
     setSelectedPath(path);
     setActiveProposal(null);
     try {
@@ -186,105 +399,147 @@ export default function App() {
     }
   };
 
+  const submitNewFile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProject) return;
+    const trimmed = newFilePath.trim();
+    if (!trimmed) {
+      setNewFileError("Please enter a relative file path.");
+      return;
+    }
+    setBusy(true);
+    setNewFileError(null);
+    try {
+      const created = await api.createFile(activeProject.id, trimmed, "");
+      const treeRes = await api.getTree(activeProject.id);
+      setTree(treeRes.tree);
+      setSelectedPath(created.path);
+      setActiveProposal(null);
+      setActiveFile(created);
+      setShowNewFileModal(false);
+      setNewFilePath("");
+      showToast(`Created ${created.path}`, "success");
+    } catch (err) {
+      setNewFileError(err instanceof Error ? err.message : "Failed to create file");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteFile = async (filePath: string) => {
+    if (!activeProject) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deleteFile(activeProject.id, filePath);
+      const treeRes = await api.getTree(activeProject.id);
+      setTree(treeRes.tree);
+      setContextFiles((prev) => prev.filter((p) => p !== filePath));
+      if (selectedPath === filePath) {
+        setSelectedPath(null);
+        setActiveFile(null);
+      }
+      showToast(`Deleted ${filePath}`, "info");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openSettingsModal = () => {
+    if (!activeProject) return;
+    setSettingsName(activeProject.name);
+    setSettingsModel(activeProject.default_model || models[0] || "gemini-3.5-flash-lite");
+    setSettingsPrompt(activeProject.system_prompt || "");
+    setSettingsError(null);
+    setShowSettingsModal(true);
+  };
+
+  const submitSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProject) return;
+    setBusy(true);
+    setSettingsError(null);
+    try {
+      const updated = await api.updateProject(activeProject.id, {
+        name: settingsName.trim() || activeProject.name,
+        default_model: settingsModel,
+        system_prompt: settingsPrompt,
+      });
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      setActiveProject(updated);
+      setModel(updated.default_model);
+      setShowSettingsModal(false);
+      showToast("Settings saved", "success");
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : "Failed to save settings");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteProject = async () => {
+    if (!activeProject || busy) return;
+    setBusy(true);
+    setSettingsError(null);
+    try {
+      await api.deleteProject(activeProject.id);
+      const remaining = projects.filter((p) => p.id !== activeProject.id);
+      setProjects(remaining);
+      setActiveProject(remaining[0] ?? null);
+      if (remaining.length === 0) {
+        setTree([]);
+        setSessions([]);
+        setSession(null);
+        setMessages([]);
+        setProposals([]);
+        setCommands([]);
+        setActiveFile(null);
+        setActiveProposal(null);
+      }
+      setShowSettingsModal(false);
+      showToast(`Unregistered ${activeProject.name}`, "info");
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : "Failed to unregister project");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveFile = async (filePath: string, content: string, expectedSha?: string) => {
+    if (!activeProject) return;
+    setError(null);
+    const saved = await api.saveFile(activeProject.id, filePath, content, expectedSha);
+    setActiveFile(saved);
+    showToast(`Saved ${filePath}`, "success");
+  };
+
+  const handleQuickVerify = async (commandKey: string) => {
+    if (!session) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.requestCommand(session.id, commandKey, "Post-apply verification");
+      await refreshSession(session.id);
+      setPanelTab("commands");
+      showToast(`Queued ${commandKey}`, "info");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to request verification command");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleToggleContext = (path: string) => {
     setContextFiles((prev) =>
       prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
     );
   };
 
-  const handleSend = async (prompt: string) => {
+  const handleSend = (prompt: string) => {
     if (!session || streaming) return;
     setError(null);
     setPanelTab("chat");
-    setStreaming(true);
-    setStatusText("Connecting...");
-    setStreamBuffer("");
-    setToolActivities([]);
-
-    const tempUserMsg: Message = {
-      id: `tmp-${Date.now()}`,
-      role: "user",
-      content: prompt,
-      created_at: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, tempUserMsg]);
-
-    try {
-      const res = await fetch("/api/chat/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          session_id: session.id,
-          prompt,
-          context_files: contextFiles,
-          model,
-        }),
-      });
-      if (!res.ok || !res.body) {
-        throw new Error(`Stream failed (HTTP ${res.status})`);
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const chunks = buffer.split("\n\n");
-        buffer = chunks.pop() || "";
-
-        for (const chunk of chunks) {
-          let eventName = "message";
-          let dataLine = "";
-          for (const line of chunk.split("\n")) {
-            if (line.startsWith("event:")) eventName = line.slice(6).trim();
-            if (line.startsWith("data:")) dataLine += line.slice(5).trim();
-          }
-          if (!dataLine) continue;
-          const payload = JSON.parse(dataLine);
-
-          if (eventName === "status") {
-            setStatusText(payload.message || "");
-          } else if (eventName === "tool_call") {
-            setToolActivities((prev) => [...prev, { name: payload.name, args: payload.args || {} }]);
-          } else if (eventName === "text") {
-            setStreamBuffer((prev) => prev + (payload.delta || ""));
-          } else if (eventName === "proposal") {
-            const p: Proposal = {
-              id: payload.proposal_id,
-              file_path: payload.file_path,
-              diff_text: payload.diff_text,
-              reason: payload.reason || "",
-              status: payload.status || "pending",
-              created_at: new Date().toISOString(),
-            };
-            setActiveProposal(p);
-          } else if (eventName === "command_request") {
-            const c: CommandRequest = {
-              id: payload.command_id,
-              session_id: session.id,
-              command_key: payload.command_key,
-              reason: payload.reason || "",
-              status: payload.status || "pending",
-              created_at: payload.created_at || new Date().toISOString(),
-            };
-            setCommands((prev) => [c, ...prev.filter((item) => item.id !== c.id)]);
-          } else if (eventName === "error") {
-            setError(payload.message || "Agent error");
-          }
-        }
-      }
-
-      await refreshSession(session.id);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Chat stream error");
-    } finally {
-      setStreaming(false);
-      setStreamBuffer("");
-      setStatusText("");
-    }
+    void sendPrompt({ sessionId: session.id, prompt, contextFiles, model });
   };
 
   const handleProposalAction = async (
@@ -295,15 +550,27 @@ export default function App() {
     setBusy(true);
     setError(null);
     try {
-      if (action === "apply") await api.applyProposal(proposalId);
-      if (action === "reject") await api.rejectProposal(proposalId);
-      if (action === "revert") await api.revertProposal(proposalId);
+      if (action === "apply") {
+        await api.applyProposal(proposalId);
+        showToast("Proposal applied", "success");
+      } else if (action === "reject") {
+        await api.rejectProposal(proposalId);
+        showToast("Proposal rejected", "info");
+      } else {
+        await api.revertProposal(proposalId);
+        showToast("Proposal reverted", "info");
+      }
       await refreshSession(session.id);
       const treeRes = await api.getTree(activeProject.id);
       setTree(treeRes.tree);
       if (selectedPath) {
-        const file = await api.readFile(activeProject.id, selectedPath);
-        setActiveFile(file);
+        try {
+          const file = await api.readFile(activeProject.id, selectedPath);
+          setActiveFile(file);
+        } catch {
+          setSelectedPath(null);
+          setActiveFile(null);
+        }
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : `Failed to ${action} proposal`);
@@ -312,16 +579,13 @@ export default function App() {
     }
   };
 
-  const handleCommandAction = async (
-    action: "approve" | "reject",
-    commandId: string
-  ) => {
+  const handleCommandAction = async (action: "approve" | "reject", commandId: string) => {
     if (!session) return;
     setBusy(true);
     setError(null);
     try {
       if (action === "approve") await api.approveCommand(commandId);
-      if (action === "reject") await api.rejectCommand(commandId);
+      else await api.rejectCommand(commandId);
       await refreshSession(session.id);
     } catch (e) {
       setError(e instanceof Error ? e.message : `Failed to ${action} command`);
@@ -330,88 +594,63 @@ export default function App() {
     }
   };
 
-  return (
-    <div className="flex h-screen flex-col bg-[var(--bg-canvas)] text-zinc-100">
-      <header className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800 px-3 bg-[var(--bg-header)]">
-        <div className="flex items-center gap-2 min-w-0">
-          <button
-            onClick={() => setShowSidebar((v) => !v)}
-            className="flex h-7 w-7 items-center justify-center rounded text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 shrink-0"
-            title={showSidebar ? "Collapse file tree" : "Expand file tree"}
-          >
-            {showSidebar ? <PanelLeftClose className="h-4 w-4" /> : <PanelLeftOpen className="h-4 w-4" />}
-          </button>
-          <span className="text-xs font-semibold tracking-tight text-white shrink-0">
-            Gemini Agent Workspace
-          </span>
-          <select
-            value={activeProject?.id || ""}
-            onChange={(e) => {
-              const found = projects.find((p) => p.id === e.target.value) || null;
-              setActiveProject(found);
-            }}
-            className="h-7 rounded border border-zinc-800 bg-zinc-900 px-2 text-xs text-zinc-200 outline-none focus-visible:ring-2 focus-visible:ring-zinc-500"
-          >
-            {projects.length === 0 && <option value="">No project registered</option>}
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-          <button
-            onClick={openProjectModal}
-            className="flex h-7 items-center gap-1 rounded border border-zinc-700 px-2.5 text-xs text-zinc-200 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 shrink-0"
-          >
-            <Plus className="h-3.5 w-3.5" /> Add Project
-          </button>
+  const handleRefreshTree = () => {
+    if (!activeProject) return;
+    api
+      .getTree(activeProject.id)
+      .then((r) => setTree(r.tree))
+      .catch((e) => setError(e instanceof Error ? e.message : "Failed to refresh tree"));
+  };
 
-          {activeProject && (
-            <>
-              <span className="h-4 w-px bg-zinc-800 shrink-0" />
-              <select
-                value={session?.id || ""}
-                onChange={(e) => {
-                  const found = sessions.find((s) => s.id === e.target.value) || null;
-                  if (found) {
-                    setSession(found);
-                    setActiveProposal(null);
-                  }
-                }}
-                disabled={streaming}
-                className="h-7 max-w-44 rounded border border-zinc-800 bg-zinc-900 px-2 text-xs text-zinc-200 outline-none disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-zinc-500"
-                title="Switch chat session"
-              >
-                {sessions.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.title}
-                  </option>
-                ))}
-              </select>
-              <button
-                onClick={openSessionModal}
-                disabled={streaming}
-                className="flex h-7 items-center gap-1 rounded border border-zinc-700 px-2.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 shrink-0"
-                title="Create new session"
-              >
-                <MessageSquarePlus className="h-3.5 w-3.5" /> New Session
-              </button>
-            </>
-          )}
-        </div>
-        <button
-          onClick={() => activeProject && api.getTree(activeProject.id).then((r) => setTree(r.tree))}
-          className="flex h-7 items-center gap-1 rounded px-2 text-xs text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 shrink-0"
-          title="Refresh file tree"
-        >
-          <RefreshCw className="h-3.5 w-3.5" /> Refresh
-        </button>
-      </header>
+  const pendingProposals = proposals.filter((p) => p.status === "pending").length;
+  const pendingCommands = commands.filter((c) => c.status === "pending").length;
+
+  return (
+    <div
+      className={`flex h-screen flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] ${
+        resizingChat ? "select-none cursor-col-resize" : ""
+      }`}
+    >
+      <WorkspaceHeader
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        showSidebar={showSidebar}
+        onToggleSidebar={() => setShowSidebar((v) => !v)}
+        health={health}
+        projects={projects}
+        activeProject={activeProject}
+        onSelectProject={selectProject}
+        onOpenProject={() => void openProjectModal()}
+        sessions={sessions}
+        session={session}
+        onSelectSession={(s) => {
+          setSession(s);
+          setActiveProposal(null);
+        }}
+        onRenameSession={openRenameSessionModal}
+        onDeleteSession={() => void handleDeleteSession()}
+        onCreateSession={openCreateSessionModal}
+        onOpenSettings={openSettingsModal}
+        onRefreshTree={handleRefreshTree}
+        streaming={streaming}
+        busy={busy}
+      />
 
       {error && (
-        <div className="flex items-center justify-between border-b border-rose-900 bg-rose-950/60 px-4 py-1.5 text-xs text-rose-200">
+        <div
+          role="alert"
+          style={{
+            backgroundColor: "var(--danger-bg)",
+            borderColor: "var(--danger-border)",
+            color: "var(--danger-text)",
+          }}
+          className="flex items-center justify-between border-b px-5 py-2 text-sm"
+        >
           <span>{error}</span>
-          <button onClick={() => setError(null)} className="text-rose-300 hover:text-white">
+          <button
+            onClick={() => setError(null)}
+            className="font-medium underline underline-offset-2 hover:opacity-80"
+          >
             Dismiss
           </button>
         </div>
@@ -419,44 +658,92 @@ export default function App() {
 
       <div className="flex min-h-0 flex-1">
         {showSidebar && (
-          <aside className="w-64 shrink-0 overflow-auto border-r border-zinc-800 bg-[var(--bg-panel)]">
-            <div className="border-b border-zinc-800 px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-zinc-400">
-              Files (check to attach)
+          <nav
+            aria-label="Project files"
+            className="w-72 shrink-0 overflow-auto border-r border-[var(--border-subtle)] bg-[var(--bg-panel)]"
+          >
+            <div className="flex items-center justify-between px-4 pt-3 pb-1">
+              <span className="text-xs font-medium text-[var(--text-muted)]">
+                Files
+              </span>
+              {activeProject && (
+                <button
+                  type="button"
+                  aria-label="Create new file"
+                  onClick={() => {
+                    setNewFilePath("");
+                    setNewFileError(null);
+                    setShowNewFileModal(true);
+                  }}
+                  className="rounded-md p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title="New file"
+                >
+                  <FilePlus className="h-4 w-4" />
+                </button>
+              )}
             </div>
             <FileTree
               nodes={tree}
               selectedPath={selectedPath}
               contextFiles={contextFiles}
-              onSelectFile={handleSelectFile}
+              onSelectFile={(p) => void handleSelectFile(p)}
               onToggleContext={handleToggleContext}
             />
-          </aside>
+          </nav>
         )}
 
-        <main className="min-w-0 flex-1 overflow-hidden border-r border-zinc-800 bg-[var(--bg-canvas)]">
+        <main className="min-w-0 flex-1 overflow-hidden bg-[var(--bg-canvas)]">
           {!activeProject ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
-              <p className="text-xs text-zinc-400">No project registered yet.</p>
+            <div className="flex h-full flex-col items-center justify-center gap-4 p-8 text-center">
+              <div className="space-y-1.5">
+                <h1 className="text-base font-medium text-[var(--text-primary)]">
+                  Open a local project
+                </h1>
+                <p className="text-sm text-[var(--text-muted)]">
+                  Inspect files, review proposed diffs, and run verification commands.
+                </p>
+              </div>
               <button
-                onClick={openProjectModal}
-                className="flex h-8 items-center gap-1.5 rounded bg-blue-600 px-3 text-xs font-medium text-white hover:bg-blue-500"
+                onClick={() => void openProjectModal()}
+                className="flex h-9 items-center gap-2 rounded-lg bg-[var(--accent)] px-4 text-sm font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]"
               >
-                <Plus className="h-3.5 w-3.5" /> Add Project
+                <FolderOpen className="h-4 w-4" /> Open Project
               </button>
             </div>
           ) : (
             <DiffViewer
+              projectId={activeProject.id}
               activeFile={activeFile}
               activeProposal={activeProposal}
+              inContext={activeFile ? contextFiles.includes(activeFile.path) : false}
+              onToggleContext={handleToggleContext}
               busy={busy}
-              onApply={(id) => handleProposalAction("apply", id)}
-              onReject={(id) => handleProposalAction("reject", id)}
-              onRevert={(id) => handleProposalAction("revert", id)}
+              onApply={(id) => void handleProposalAction("apply", id)}
+              onReject={(id) => void handleProposalAction("reject", id)}
+              onRevert={(id) => void handleProposalAction("revert", id)}
+              onSaveFile={handleSaveFile}
+              onDeleteFile={handleDeleteFile}
+              onQuickVerify={(key) => void handleQuickVerify(key)}
+              onDirtyChange={setFileDirty}
+              onError={setError}
             />
           )}
         </main>
 
-        <section className="w-96 shrink-0 overflow-hidden bg-[var(--bg-panel)]">
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize agent panel"
+          onMouseDown={startChatResize}
+          className="w-px shrink-0 cursor-col-resize bg-[var(--border-subtle)] transition-colors hover:w-1 hover:bg-[var(--border-strong)]"
+          title="Drag to resize agent panel"
+        />
+
+        <section
+          aria-label="Gemini Agent panel"
+          style={{ width: `${chatWidth}px` }}
+          className="shrink-0 overflow-hidden bg-[var(--bg-panel)]"
+        >
           <ChatPanel
             messages={messages}
             proposals={proposals}
@@ -468,131 +755,118 @@ export default function App() {
             streamBuffer={streamBuffer}
             toolActivities={toolActivities}
             model={model}
+            models={models}
             activeTab={panelTab}
             onTabChange={setPanelTab}
             onModelChange={setModel}
             onSend={handleSend}
+            onStop={stopStream}
             onOpenProposal={(p) => setActiveProposal(p)}
-            onApproveCommand={(id) => handleCommandAction("approve", id)}
-            onRejectCommand={(id) => handleCommandAction("reject", id)}
+            onApproveCommand={(id) => void handleCommandAction("approve", id)}
+            onRejectCommand={(id) => void handleCommandAction("reject", id)}
             onClearContext={() => setContextFiles([])}
           />
         </section>
       </div>
 
+      <StatusBar
+        health={health}
+        activeProject={activeProject}
+        pendingProposals={pendingProposals}
+        pendingCommands={pendingCommands}
+        model={model}
+        theme={theme}
+        onOpenTab={setPanelTab}
+      />
+
       {showProjectModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <form
-            onSubmit={submitAddProject}
-            className="w-full max-w-md rounded-lg border border-zinc-800 bg-zinc-950 p-4 shadow-xl"
-          >
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-medium text-white">Add Project</h2>
-              <button
-                type="button"
-                onClick={() => setShowProjectModal(false)}
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="space-y-3">
-              <div>
-                <label className="mb-1 block text-xs text-zinc-400">
-                  Absolute directory path
-                </label>
-                <input
-                  autoFocus
-                  type="text"
-                  value={newProjectPath}
-                  onChange={(e) => setNewProjectPath(e.target.value)}
-                  placeholder="/Users/you/Projects/my-app"
-                  className="h-8 w-full rounded border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-100 outline-none focus:border-zinc-500"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-zinc-400">
-                  Display name (optional)
-                </label>
-                <input
-                  type="text"
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                  placeholder="Defaults to folder name"
-                  className="h-8 w-full rounded border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-100 outline-none focus:border-zinc-500"
-                />
-              </div>
-              {projectModalError && (
-                <p className="text-xs text-rose-400">{projectModalError}</p>
-              )}
-            </div>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowProjectModal(false)}
-                className="h-7 rounded border border-zinc-700 px-3 text-xs text-zinc-200 hover:bg-zinc-800"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={busy}
-                className="h-7 rounded bg-blue-600 px-3 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
-              >
-                Register
-              </button>
-            </div>
-          </form>
-        </div>
+        <ProjectModal
+          path={newProjectPath}
+          name={newProjectName}
+          error={projectModalError}
+          busy={busy}
+          onPathChange={setNewProjectPath}
+          onNameChange={setNewProjectName}
+          onSubmit={(e) => void submitAddProject(e)}
+          onClose={() => setShowProjectModal(false)}
+        />
       )}
 
-      {showSessionModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <form
-            onSubmit={submitNewSession}
-            className="w-full max-w-sm rounded-lg border border-zinc-800 bg-zinc-950 p-4 shadow-xl"
+      {sessionModalMode && (
+        <SessionModal
+          mode={sessionModalMode}
+          title={sessionModalTitle}
+          error={sessionModalError}
+          busy={busy}
+          onTitleChange={setSessionModalTitle}
+          onSubmit={(e) => void submitSessionModal(e)}
+          onClose={() => setSessionModalMode(null)}
+        />
+      )}
+
+      {showNewFileModal && (
+        <NewFileModal
+          path={newFilePath}
+          error={newFileError}
+          busy={busy}
+          onPathChange={setNewFilePath}
+          onSubmit={(e) => void submitNewFile(e)}
+          onClose={() => setShowNewFileModal(false)}
+        />
+      )}
+
+      {showSettingsModal && activeProject && (
+        <SettingsModal
+          project={activeProject}
+          name={settingsName}
+          model={settingsModel}
+          models={models}
+          prompt={settingsPrompt}
+          error={settingsError}
+          busy={busy}
+          onNameChange={setSettingsName}
+          onModelChange={setSettingsModel}
+          onPromptChange={setSettingsPrompt}
+          onSubmit={(e) => void submitSettings(e)}
+          onDeleteProject={() => void handleDeleteProject()}
+          onClose={() => setShowSettingsModal(false)}
+        />
+      )}
+
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={
+            toast.kind === "success"
+              ? {
+                  backgroundColor: "var(--bg-elevated)",
+                  borderColor: "var(--success-border)",
+                  color: "var(--success-text)",
+                }
+              : toast.kind === "error"
+              ? {
+                  backgroundColor: "var(--bg-elevated)",
+                  borderColor: "var(--danger-border)",
+                  color: "var(--danger-text)",
+                }
+              : {
+                  backgroundColor: "var(--bg-elevated)",
+                  borderColor: "var(--border-strong)",
+                  color: "var(--text-primary)",
+                }
+          }
+          className="fixed bottom-10 right-5 z-[60] flex items-center gap-2.5 rounded-xl border px-4 py-2.5 text-sm shadow-lg transition-all"
+        >
+          <span>{toast.message}</span>
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => setToast(null)}
+            className="ml-1 rounded p-0.5 opacity-70 hover:opacity-100"
           >
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-medium text-white">New Session</h2>
-              <button
-                type="button"
-                onClick={() => setShowSessionModal(false)}
-                className="rounded p-1 text-zinc-400 hover:bg-zinc-900 hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs text-zinc-400">Session title</label>
-              <input
-                autoFocus
-                type="text"
-                value={newSessionTitle}
-                onChange={(e) => setNewSessionTitle(e.target.value)}
-                placeholder="e.g. Refactor API routes"
-                className="h-8 w-full rounded border border-zinc-800 bg-zinc-900 px-2.5 text-xs text-zinc-100 outline-none focus:border-zinc-500"
-              />
-              {sessionModalError && (
-                <p className="mt-2 text-xs text-rose-400">{sessionModalError}</p>
-              )}
-            </div>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowSessionModal(false)}
-                className="h-7 rounded border border-zinc-700 px-3 text-xs text-zinc-200 hover:bg-zinc-800"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={busy}
-                className="h-7 rounded bg-blue-600 px-3 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
-              >
-                Create
-              </button>
-            </div>
-          </form>
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
     </div>

@@ -1,7 +1,9 @@
 import type {
   CommandRequest,
   FileContent,
+  HealthStatus,
   Message,
+  ModelsResponse,
   Project,
   Proposal,
   Session,
@@ -17,9 +19,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     let detail = `HTTP ${res.status}`;
     try {
       const body = await res.json();
-      if (body?.detail) detail = body.detail;
+      if (body?.detail) detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
     } catch {
-      detail = await res.text();
+      const text = await res.text();
+      if (text) detail = text;
     }
     throw new Error(detail);
   }
@@ -27,7 +30,50 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getHealth: () => request<HealthStatus>("/health"),
+  listModels: () => request<ModelsResponse>("/api/models"),
   listProjects: () => request<Project[]>("/api/projects"),
+  updateProject: (
+    projectId: string,
+    payload: { name?: string; system_prompt?: string; default_model?: string }
+  ) =>
+    request<Project>(`/api/projects/${projectId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteProject: (projectId: string) =>
+    request<{ id: string; name: string; deleted: boolean }>(`/api/projects/${projectId}`, {
+      method: "DELETE",
+    }),
+  saveFile: (
+    projectId: string,
+    path: string,
+    content: string,
+    expected_sha256?: string
+  ) =>
+    request<FileContent>(`/api/projects/${projectId}/file`, {
+      method: "PUT",
+      body: JSON.stringify({ path, content, expected_sha256 }),
+    }),
+  createFile: (projectId: string, path: string, content = "") =>
+    request<FileContent>(`/api/projects/${projectId}/file`, {
+      method: "PUT",
+      body: JSON.stringify({ path, content, create_only: true }),
+    }),
+  deleteFile: (projectId: string, path: string) =>
+    request<{ path: string; deleted: boolean }>(
+      `/api/projects/${projectId}/file?path=${encodeURIComponent(path)}`,
+      { method: "DELETE" }
+    ),
+  requestCommand: (sessionId: string, command_key: string, reason = "Post-apply verification") =>
+    request<CommandRequest>(`/api/sessions/${sessionId}/commands`, {
+      method: "POST",
+      body: JSON.stringify({ command_key, reason }),
+    }),
+  pickFolder: () =>
+    request<{ canceled: boolean; path: string | null }>("/api/projects/pick-folder", {
+      method: "POST",
+    }),
   createProject: (name: string, root_path: string) =>
     request<Project>("/api/projects", {
       method: "POST",
@@ -47,6 +93,15 @@ export const api = {
     request<Session>("/api/sessions", {
       method: "POST",
       body: JSON.stringify({ project_id, title }),
+    }),
+  updateSession: (sessionId: string, title: string) =>
+    request<Session>(`/api/sessions/${sessionId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
+  deleteSession: (sessionId: string) =>
+    request<{ id: string; title: string; deleted: boolean }>(`/api/sessions/${sessionId}`, {
+      method: "DELETE",
     }),
   getMessages: (sessionId: string) =>
     request<Message[]>(`/api/sessions/${sessionId}/messages`),

@@ -1,28 +1,40 @@
 import hashlib
+import mimetypes
 import sqlite3
-import uuid
-from datetime import datetime, timezone
+import subprocess
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from app.config import MAX_FILE_SIZE_BYTES
+from app.config import DEFAULT_MODEL, MAX_FILE_SIZE_BYTES, MAX_PREVIEW_FILE_SIZE_BYTES
 from app.db.database import get_db
-from app.security.path_guard import PathTraversalError, resolve_safe_path
-from app.security.secret_guard import SecretAccessError, assert_not_secret, is_ignored_part, is_secret_path
+from app.services.file_service import build_tree, detect_file_kind, safe_content_disposition
+from app.utils import new_id, now_iso, resolve_project_target
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
-
-MAX_TREE_DEPTH = 10
 
 
 class ProjectCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     root_path: str = Field(..., min_length=1)
     system_prompt: str = ""
-    default_model: str = "gemini-2.5-flash"
+    default_model: str = DEFAULT_MODEL
+
+
+class ProjectUpdatePayload(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    system_prompt: str | None = None
+    default_model: str | None = None
+
+
+class FileWritePayload(BaseModel):
+    path: str = Field(..., min_length=1)
+    content: str
+    expected_sha256: str | None = None
+    create_only: bool = False
 
 
 def _get_project_or_404(project_id: str) -> sqlite3.Row:
@@ -35,50 +47,52 @@ def _get_project_or_404(project_id: str) -> sqlite3.Row:
     return row
 
 
-def _is_safe_entry(root: Path, entry: Path) -> bool:
-    if entry.is_symlink():
-        return False
+@router.post("/pick-folder")
+def pick_folder() -> dict[str, Any]:
+    """Open native macOS folder picker dialog using osascript."""
+    script = (
+        'tell application "System Events" to activate\n'
+        'POSIX path of (choose folder with prompt "Select project folder")'
+    )
     try:
-        return entry.resolve(strict=False).is_relative_to(root)
-    except OSError:
-        return False
+        proc = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=408, detail="Folder picker timed out.")
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=501,
+            detail="Native folder picker (osascript) is only available on macOS.",
+        )
 
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        if "-128" in err or "User canceled" in err:
+            return {"canceled": True, "path": None}
+        raise HTTPException(status_code=500, detail=err or "Failed to open folder picker.")
 
-def _build_tree(root: Path, current: Path, depth: int = 0) -> list[dict[str, Any]]:
-    if depth > MAX_TREE_DEPTH:
-        return []
-    nodes: list[dict[str, Any]] = []
-    for entry in sorted(current.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
-        if not _is_safe_entry(root, entry):
-            continue
-        if entry.is_dir():
-            if is_ignored_part(entry.name):
-                continue
-            nodes.append({
-                "name": entry.name,
-                "path": entry.relative_to(root).as_posix(),
-                "type": "dir",
-                "children": _build_tree(root, entry, depth + 1),
-            })
-        else:
-            if is_secret_path(entry):
-                continue
-            nodes.append({
-                "name": entry.name,
-                "path": entry.relative_to(root).as_posix(),
-                "type": "file",
-                "size": entry.stat().st_size,
-            })
-    return nodes
+    selected = (proc.stdout or "").strip().rstrip("/")
+    if not selected:
+        return {"canceled": True, "path": None}
+    return {"canceled": False, "path": selected}
 
 
 @router.post("", status_code=201)
 def create_project(payload: ProjectCreateRequest) -> dict[str, Any]:
-    root = Path(payload.root_path).resolve(strict=False)
+    root = Path(payload.root_path).expanduser().resolve(strict=False)
     if not root.exists() or not root.is_dir():
         raise HTTPException(status_code=400, detail="root_path must be an existing directory.")
-    project_id = uuid.uuid4().hex[:12]
-    now = datetime.now(timezone.utc).isoformat()
+    if root == Path(root.anchor):
+        raise HTTPException(status_code=400, detail="Cannot register filesystem root as a project.")
+    project_id = new_id()
+    now = now_iso()
+    name = payload.name.strip() or root.name or "Project"
+    default_model = payload.default_model.strip() or DEFAULT_MODEL
     try:
         with get_db() as conn:
             conn.execute(
@@ -86,15 +100,16 @@ def create_project(payload: ProjectCreateRequest) -> dict[str, Any]:
                 INSERT INTO projects (id, name, root_path, system_prompt, default_model, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (project_id, payload.name, str(root), payload.system_prompt, payload.default_model, now),
+                (project_id, name, str(root), payload.system_prompt, default_model, now),
             )
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="A project with this root_path is already registered.")
     return {
         "id": project_id,
-        "name": payload.name,
+        "name": name,
         "root_path": str(root),
-        "default_model": payload.default_model,
+        "system_prompt": payload.system_prompt,
+        "default_model": default_model,
         "created_at": now,
     }
 
@@ -103,9 +118,56 @@ def create_project(payload: ProjectCreateRequest) -> dict[str, Any]:
 def list_projects() -> list[dict[str, Any]]:
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT id, name, root_path, default_model, created_at FROM projects ORDER BY created_at DESC"
+            """
+            SELECT id, name, root_path, system_prompt, default_model, created_at
+            FROM projects
+            ORDER BY created_at DESC
+            """
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+@router.patch("/{project_id}")
+def update_project(project_id: str, payload: ProjectUpdatePayload) -> dict[str, Any]:
+    with get_db() as conn:
+        proj = conn.execute(
+            "SELECT id, name, root_path, system_prompt, default_model, created_at FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found.")
+
+        new_name = (payload.name.strip() if payload.name is not None else proj["name"]) or proj["name"]
+        new_system_prompt = (
+            payload.system_prompt
+            if payload.system_prompt is not None
+            else (proj["system_prompt"] or "")
+        )
+        new_model = (
+            payload.default_model.strip() if payload.default_model is not None else proj["default_model"]
+        ) or DEFAULT_MODEL
+
+        conn.execute(
+            "UPDATE projects SET name = ?, system_prompt = ?, default_model = ? WHERE id = ?",
+            (new_name, new_system_prompt, new_model, project_id),
+        )
+        updated = conn.execute(
+            "SELECT id, name, root_path, system_prompt, default_model, created_at FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+    return dict(updated)
+
+
+@router.delete("/{project_id}")
+def delete_project(project_id: str) -> dict[str, Any]:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, name FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+    return {"id": project_id, "name": row["name"], "deleted": True}
 
 
 @router.get("/{project_id}/tree")
@@ -117,7 +179,7 @@ def get_project_tree(project_id: str) -> dict[str, Any]:
     return {
         "project_id": project_id,
         "root_path": str(root),
-        "tree": _build_tree(root, root),
+        "tree": build_tree(root, root),
     }
 
 
@@ -131,37 +193,138 @@ def read_project_file(
     if start_line is not None and end_line is not None and start_line > end_line:
         raise HTTPException(status_code=400, detail="start_line must be less than or equal to end_line.")
     project = _get_project_or_404(project_id)
-    root = Path(project["root_path"]).resolve(strict=False)
-    try:
-        target = resolve_safe_path(root, path)
-        rel_path = target.relative_to(root)
-        assert_not_secret(rel_path)
-    except (PathTraversalError, SecretAccessError) as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+    target, rel_path = resolve_project_target(project["root_path"], path)
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found.")
+
     size = target.stat().st_size
+    if size > MAX_PREVIEW_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File size ({size} bytes) exceeds preview limit ({MAX_PREVIEW_FILE_SIZE_BYTES} bytes).",
+        )
+
+    raw_bytes = target.read_bytes()
+    file_hash = hashlib.sha256(raw_bytes).hexdigest()
+    kind, mime_type = detect_file_kind(target, raw_bytes)
+
+    if kind in ("image", "pdf", "binary"):
+        return {
+            "path": rel_path.as_posix(),
+            "size": size,
+            "sha256": file_hash,
+            "total_lines": 0,
+            "kind": kind,
+            "mime_type": mime_type,
+            "content": "",
+        }
+
     if size > MAX_FILE_SIZE_BYTES:
         raise HTTPException(
             status_code=413,
             detail=f"File size ({size} bytes) exceeds limit ({MAX_FILE_SIZE_BYTES} bytes).",
         )
-    raw_bytes = target.read_bytes()
-    file_hash = hashlib.sha256(raw_bytes).hexdigest()
+
     try:
         content = raw_bytes.decode("utf-8")
     except UnicodeDecodeError:
-        raise HTTPException(status_code=415, detail="Binary files are not supported.")
+        content = raw_bytes.decode("utf-8", errors="replace")
+
     lines = content.splitlines()
     total_lines = len(lines)
     if start_line is not None or end_line is not None:
         s = (start_line or 1) - 1
         e = end_line if end_line is not None else total_lines
         content = "\n".join(lines[s:e])
+
     return {
         "path": rel_path.as_posix(),
         "size": size,
         "sha256": file_hash,
         "total_lines": total_lines,
+        "kind": "text",
+        "mime_type": mime_type,
         "content": content,
     }
+
+
+@router.get("/{project_id}/raw")
+def read_project_file_raw(project_id: str, path: str, download: bool = False):
+    project = _get_project_or_404(project_id)
+    target, _ = resolve_project_target(project["root_path"], path, allow_root=True)
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found.")
+
+    size = target.stat().st_size
+    if size > MAX_PREVIEW_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File size ({size} bytes) exceeds download limit ({MAX_PREVIEW_FILE_SIZE_BYTES} bytes).",
+        )
+
+    mime_type, _ = mimetypes.guess_type(target.name)
+    mime_type = mime_type or "application/octet-stream"
+    headers: dict[str, str] = {"X-Content-Type-Options": "nosniff"}
+    if download:
+        headers["Content-Disposition"] = safe_content_disposition(target.name)
+    elif mime_type == "image/svg+xml" or target.suffix.lower() == ".svg":
+        headers["Content-Security-Policy"] = (
+            "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+        )
+    return FileResponse(path=str(target), media_type=mime_type, headers=headers)
+
+
+@router.put("/{project_id}/file")
+def save_project_file(project_id: str, payload: FileWritePayload) -> dict[str, Any]:
+    project = _get_project_or_404(project_id)
+    target, rel = resolve_project_target(project["root_path"], payload.path)
+
+    raw_new = payload.content.encode("utf-8")
+    if len(raw_new) > MAX_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File exceeds max size limit ({MAX_FILE_SIZE_BYTES} bytes).",
+        )
+
+    if target.exists():
+        if payload.create_only:
+            raise HTTPException(status_code=409, detail=f"File '{rel.as_posix()}' already exists.")
+        if not target.is_file():
+            raise HTTPException(status_code=400, detail="Target path is not a file.")
+        current_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+        if payload.expected_sha256 and current_hash != payload.expected_sha256:
+            raise HTTPException(
+                status_code=409,
+                detail="File was modified externally. Reload the file before saving.",
+            )
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(raw_new)
+    new_hash = hashlib.sha256(raw_new).hexdigest()
+    mime_type, _ = mimetypes.guess_type(target.name)
+    return {
+        "path": rel.as_posix(),
+        "size": len(raw_new),
+        "sha256": new_hash,
+        "total_lines": len(payload.content.splitlines()),
+        "kind": "text",
+        "mime_type": mime_type or "text/plain",
+        "content": payload.content,
+    }
+
+
+@router.delete("/{project_id}/file")
+def delete_project_file(
+    project_id: str,
+    path: str = Query(..., description="Relative file path inside the project"),
+) -> dict[str, Any]:
+    project = _get_project_or_404(project_id)
+    target, rel = resolve_project_target(project["root_path"], path)
+
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="File not found.")
+    if not target.is_file():
+        raise HTTPException(status_code=400, detail="Only regular files can be deleted.")
+
+    target.unlink()
+    return {"path": rel.as_posix(), "deleted": True}

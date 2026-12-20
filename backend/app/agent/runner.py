@@ -1,7 +1,7 @@
 import json
+import logging
 import os
-import uuid
-from datetime import datetime, timezone
+import time
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -9,12 +9,19 @@ from google import genai
 from google.genai import types
 
 from app.agent.tools import GEMINI_TOOLS, dispatch_tool
+from app.config import DEFAULT_MODEL
 from app.db.database import get_db
+from app.utils import new_id, now_iso
+
+logger = logging.getLogger("gemini_workspace.runner")
 
 DEFAULT_MAX_TURNS = 8
+MAX_TRANSIENT_RETRIES = 2
+TRANSIENT_MARKERS = ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "temporarily unavailable")
+
 DEFAULT_SYSTEM_PROMPT = (
     "You are a careful coding agent inside a local workspace. "
-    "Inspect files with list_files and read_file before suggesting changes. "
+    "Inspect files with list_files, search_files, and read_file before suggesting changes. "
     "Always use propose_edit when modifying or creating code so the user can review the diff first. "
     "When verification is helpful, call run_command with an allowlisted key so the user can approve it. "
     "Reply concisely in the user's language."
@@ -25,8 +32,9 @@ def _sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def _is_transient_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return any(marker in msg for marker in TRANSIENT_MARKERS)
 
 
 def _save_message(
@@ -37,8 +45,8 @@ def _save_message(
     input_tokens: int = 0,
     output_tokens: int = 0,
 ) -> str:
-    msg_id = uuid.uuid4().hex[:12]
-    now = _now_iso()
+    msg_id = new_id()
+    now = now_iso()
     with get_db() as conn:
         conn.execute(
             """
@@ -69,11 +77,73 @@ def _load_history(session_id: str, limit: int = 20) -> list[types.Content]:
     return contents
 
 
+def _generate_with_retry(
+    client: Any,
+    model_name: str,
+    history: list[types.Content],
+    config: types.GenerateContentConfig,
+) -> tuple[list[str], list[Any], types.Content | None, int, int]:
+    """Call Gemini with retry on transient errors, streaming text deltas when available."""
+    for attempt in range(MAX_TRANSIENT_RETRIES + 1):
+        try:
+            text_chunks: list[str] = []
+            fn_calls: list[Any] = []
+            collected_parts: list[types.Part] = []
+            in_tokens = 0
+            out_tokens = 0
+
+            if hasattr(client.models, "generate_content_stream"):
+                for chunk in client.models.generate_content_stream(
+                    model=model_name,
+                    contents=history,
+                    config=config,
+                ):
+                    usage = getattr(chunk, "usage_metadata", None)
+                    if usage:
+                        in_tokens = int(getattr(usage, "prompt_token_count", 0) or in_tokens)
+                        out_tokens = int(getattr(usage, "candidates_token_count", 0) or out_tokens)
+                    cand = chunk.candidates[0] if getattr(chunk, "candidates", None) else None
+                    if cand and cand.content and cand.content.parts:
+                        for part in cand.content.parts:
+                            collected_parts.append(part)
+                            if getattr(part, "text", None):
+                                text_chunks.append(part.text)
+                    chunk_calls = getattr(chunk, "function_calls", None) or []
+                    if chunk_calls:
+                        fn_calls.extend(chunk_calls)
+                content = types.Content(role="model", parts=collected_parts) if collected_parts else None
+                return text_chunks, fn_calls, content, in_tokens, out_tokens
+
+            response = client.models.generate_content(
+                model=model_name,
+                contents=history,
+                config=config,
+            )
+            usage = getattr(response, "usage_metadata", None)
+            if usage:
+                in_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
+                out_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+            candidate = response.candidates[0] if response.candidates else None
+            content = candidate.content if candidate else None
+            fn_calls = list(response.function_calls or [])
+            if not fn_calls and getattr(response, "text", None):
+                text_chunks.append(response.text)
+            return text_chunks, fn_calls, content, in_tokens, out_tokens
+        except Exception as exc:
+            if attempt < MAX_TRANSIENT_RETRIES and _is_transient_error(exc):
+                delay = 1.0 * (2**attempt)
+                logger.warning("Transient Gemini error (attempt %d): %s; retrying in %.1fs", attempt + 1, exc, delay)
+                time.sleep(delay)
+                continue
+            raise
+    return [], [], None, 0, 0
+
+
 def run_agent_stream(
     project_root: Path,
     session_id: str,
     user_prompt: str,
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = DEFAULT_MODEL,
     system_prompt: str = "",
     context_files: list[str] | None = None,
     max_turns: int = DEFAULT_MAX_TURNS,
@@ -118,30 +188,23 @@ def run_agent_stream(
     try:
         for turn in range(1, max_turns + 1):
             yield _sse("status", {"message": f"Thinking (turn {turn}/{max_turns})..."})
-            response = client.models.generate_content(
-                model=model_name,
-                contents=history,
-                config=config,
+            text_chunks, fn_calls, model_content, turn_in, turn_out = _generate_with_retry(
+                client, model_name, history, config
             )
+            total_in += turn_in
+            total_out += turn_out
 
-            usage = getattr(response, "usage_metadata", None)
-            if usage:
-                total_in += int(getattr(usage, "prompt_token_count", 0) or 0)
-                total_out += int(getattr(usage, "candidates_token_count", 0) or 0)
-
-            candidate = response.candidates[0] if response.candidates else None
-            if not candidate or not candidate.content:
+            if not model_content:
                 yield _sse("error", {"message": "Empty response from Gemini."})
                 return
 
-            history.append(candidate.content)
+            history.append(model_content)
 
-            fn_calls = response.function_calls or []
             if not fn_calls:
-                text = response.text or ""
-                if text:
-                    final_text_parts.append(text)
-                    yield _sse("text", {"delta": text})
+                for delta in text_chunks:
+                    if delta:
+                        final_text_parts.append(delta)
+                        yield _sse("text", {"delta": delta})
                 break
 
             fn_response_parts: list[types.Part] = []
@@ -166,11 +229,11 @@ def run_agent_stream(
                     types.Part.from_function_response(name=call.name, response=result)
                 )
 
-            history.append(types.Content(role="tool", parts=fn_response_parts))
+            history.append(types.Content(role="user", parts=fn_response_parts))
         else:
             yield _sse("status", {"message": f"Reached max_turns limit ({max_turns})."})
 
-        final_text = "\n".join(final_text_parts)
+        final_text = "".join(final_text_parts)
         msg_id = _save_message(
             session_id=session_id,
             role="model",
@@ -185,5 +248,8 @@ def run_agent_stream(
             "output_tokens": total_out,
             "tool_calls": len(tool_log),
         })
+    except GeneratorExit:
+        logger.info("Client disconnected during SSE stream for session %s", session_id)
     except Exception as exc:
+        logger.exception("Agent stream failed for session %s", session_id)
         yield _sse("error", {"message": str(exc)})

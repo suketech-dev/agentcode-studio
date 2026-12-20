@@ -2,8 +2,22 @@ export interface Project {
   id: string;
   name: string;
   root_path: string;
+  system_prompt?: string;
   default_model: string;
   created_at: string;
+}
+
+export interface HealthStatus {
+  status: string;
+  db: string;
+  api_key_configured: boolean;
+  default_model: string;
+  version: string;
+}
+
+export interface ModelsResponse {
+  default: string;
+  models: string[];
 }
 
 export interface TreeNode {
@@ -19,6 +33,8 @@ export interface FileContent {
   size: number;
   sha256: string;
   total_lines: number;
+  kind?: "text" | "image" | "pdf" | "binary";
+  mime_type?: string;
   content: string;
 }
 

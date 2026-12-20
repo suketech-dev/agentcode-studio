@@ -4,10 +4,26 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
 FRONTEND_DIR="$ROOT_DIR/frontend"
+MODE="${1:---dev}"
+PORT="${PORT:-8000}"
 
 if [ ! -x "$BACKEND_DIR/.venv/bin/python" ]; then
   echo "Error: Backend venv not found at $BACKEND_DIR/.venv/bin/python"
+  echo "Create it with: cd $BACKEND_DIR && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"
   exit 1
+fi
+
+if [ "$MODE" = "--prod" ] || [ "$MODE" = "prod" ]; then
+  if [ ! -f "$FRONTEND_DIR/dist/index.html" ]; then
+    echo "Frontend dist not found. Building frontend for production..."
+    if [ ! -d "$FRONTEND_DIR/node_modules" ]; then
+      (cd "$FRONTEND_DIR" && npm install)
+    fi
+    (cd "$FRONTEND_DIR" && npm run build)
+  fi
+  echo "Starting Agentcode Studio (Production) on http://127.0.0.1:$PORT ..."
+  cd "$BACKEND_DIR"
+  exec .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port "$PORT"
 fi
 
 if [ ! -d "$FRONTEND_DIR/node_modules" ]; then
@@ -30,14 +46,14 @@ cleanup() {
 
 trap cleanup EXIT INT TERM
 
-echo "Starting FastAPI Backend on http://127.0.0.1:8000 ..."
+echo "Starting FastAPI Backend (Dev) on http://127.0.0.1:$PORT ..."
 (
   cd "$BACKEND_DIR"
-  exec .venv/bin/python -m uvicorn app.main:app --reload --port 8000
+  exec .venv/bin/python -m uvicorn app.main:app --reload --host 127.0.0.1 --port "$PORT"
 ) &
 BACKEND_PID=$!
 
-echo "Starting Vite Frontend on http://localhost:5173 ..."
+echo "Starting Vite Frontend (Dev) on http://localhost:5173 ..."
 (
   cd "$FRONTEND_DIR"
   exec npm run dev

@@ -1,6 +1,13 @@
 # macOS
 .DS_Store
 
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+id_rsa
+
 # Python / Backend
 backend/.venv/
 backend/**/__pycache__/

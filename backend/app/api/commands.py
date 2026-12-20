@@ -1,9 +1,10 @@
 import subprocess
-from datetime import datetime, timezone
+import threading
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
 from app.db.database import get_db
 from app.security.command_guard import (
@@ -12,14 +13,19 @@ from app.security.command_guard import (
     resolve_command,
     truncate_output,
 )
+from app.utils import new_id, now_iso
 
 router = APIRouter(prefix="/api", tags=["commands"])
 
 COMMAND_TIMEOUT_SEC = 30
 
+_COMMAND_LOCKS_GUARD = threading.Lock()
+_RUNNING_COMMANDS: set[str] = set()
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+
+class CreateCommandPayload(BaseModel):
+    command_key: str
+    reason: str = "Post-apply verification"
 
 
 @router.get("/sessions/{session_id}/commands")
@@ -40,6 +46,18 @@ def list_session_commands(session_id: str) -> list[dict[str, Any]]:
 
 @router.post("/commands/{command_id}/approve")
 def approve_command(command_id: str) -> dict[str, Any]:
+    with _COMMAND_LOCKS_GUARD:
+        if command_id in _RUNNING_COMMANDS:
+            raise HTTPException(status_code=409, detail="Command is already running.")
+        _RUNNING_COMMANDS.add(command_id)
+    try:
+        return _execute_approved_command(command_id)
+    finally:
+        with _COMMAND_LOCKS_GUARD:
+            _RUNNING_COMMANDS.discard(command_id)
+
+
+def _execute_approved_command(command_id: str) -> dict[str, Any]:
     with get_db() as conn:
         row = conn.execute(
             """
@@ -91,7 +109,7 @@ def approve_command(command_id: str) -> dict[str, Any]:
         stdout = ""
         stderr = f"Executable not found: {exc}"
 
-    executed_at = _now_iso()
+    executed_at = now_iso()
     with get_db() as conn:
         conn.execute(
             """
@@ -142,3 +160,38 @@ def reject_command(command_id: str) -> dict[str, Any]:
 @router.get("/commands/allowlist")
 def get_allowlist() -> dict[str, list[str]]:
     return COMMAND_ALLOWLIST
+
+
+@router.post("/sessions/{session_id}/commands", status_code=201)
+def create_session_command(session_id: str, payload: CreateCommandPayload) -> dict[str, Any]:
+    if payload.command_key not in COMMAND_ALLOWLIST:
+        allowed = ", ".join(sorted(COMMAND_ALLOWLIST.keys()))
+        raise HTTPException(
+            status_code=403,
+            detail=f"Command '{payload.command_key}' is not allowed. Allowed keys: {allowed}.",
+        )
+    command_id = new_id()
+    created_at = now_iso()
+    with get_db() as conn:
+        sess = conn.execute("SELECT id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if not sess:
+            raise HTTPException(status_code=404, detail="Session not found.")
+        conn.execute(
+            """
+            INSERT INTO command_requests (id, session_id, command_key, reason, status, created_at)
+            VALUES (?, ?, ?, ?, 'pending', ?)
+            """,
+            (command_id, session_id, payload.command_key, payload.reason, created_at),
+        )
+    return {
+        "id": command_id,
+        "session_id": session_id,
+        "command_key": payload.command_key,
+        "reason": payload.reason,
+        "status": "pending",
+        "exit_code": None,
+        "stdout": "",
+        "stderr": "",
+        "created_at": created_at,
+        "executed_at": None,
+    }

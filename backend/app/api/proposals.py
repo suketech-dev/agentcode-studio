@@ -1,21 +1,13 @@
 import hashlib
 import sqlite3
-import uuid
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
 from app.db.database import get_db
-from app.security.path_guard import PathTraversalError, resolve_safe_path
-from app.security.secret_guard import SecretAccessError, assert_not_secret
+from app.utils import new_id, now_iso, resolve_project_target
 
 router = APIRouter(prefix="/api/proposals", tags=["proposals"])
-
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _get_proposal_with_project(conn: sqlite3.Connection, proposal_id: str) -> sqlite3.Row:
@@ -32,17 +24,6 @@ def _get_proposal_with_project(conn: sqlite3.Connection, proposal_id: str) -> sq
     if not row:
         raise HTTPException(status_code=404, detail="Proposal not found.")
     return row
-
-
-def _safe_target(root_path: str, file_path: str) -> Path:
-    root = Path(root_path).resolve(strict=False)
-    try:
-        target = resolve_safe_path(root, file_path)
-        rel_path = target.relative_to(root)
-        assert_not_secret(rel_path)
-    except (PathTraversalError, SecretAccessError) as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
-    return target
 
 
 @router.get("/{proposal_id}")
@@ -72,7 +53,7 @@ def apply_proposal(proposal_id: str) -> dict[str, Any]:
                 detail=f"Cannot apply proposal with status '{row['status']}'.",
             )
 
-        target = _safe_target(row["root_path"], row["file_path"])
+        target, _ = resolve_project_target(row["root_path"], row["file_path"])
         original_hash: str | None = row["original_hash"]
 
         content_before: str | None = None
@@ -103,8 +84,8 @@ def apply_proposal(proposal_id: str) -> dict[str, Any]:
 
         proposed_bytes = row["proposed_content"].encode("utf-8")
         applied_hash = hashlib.sha256(proposed_bytes).hexdigest()
-        snapshot_id = uuid.uuid4().hex[:12]
-        now = _now_iso()
+        snapshot_id = new_id()
+        now = now_iso()
 
         conn.execute(
             """
@@ -177,7 +158,7 @@ def revert_proposal(proposal_id: str) -> dict[str, Any]:
         if not snapshot:
             raise HTTPException(status_code=404, detail="Snapshot not found for this proposal.")
 
-        target = _safe_target(row["root_path"], row["file_path"])
+        target, _ = resolve_project_target(row["root_path"], row["file_path"])
         applied_hash: str | None = snapshot["applied_hash"]
 
         if applied_hash is not None:

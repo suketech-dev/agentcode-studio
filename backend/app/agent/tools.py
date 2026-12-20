@@ -1,7 +1,7 @@
 import difflib
 import hashlib
-import uuid
-from datetime import datetime, timezone
+import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,10 @@ from app.security.secret_guard import (
     is_ignored_part,
     is_secret_path,
 )
+from app.utils import new_id, now_iso
+
+MAX_SEARCH_RESULTS = 100
+MAX_SEARCH_LINE_CHARS = 300
 
 TOOL_DECLARATIONS = [
     types.FunctionDeclaration(
@@ -30,6 +34,39 @@ TOOL_DECLARATIONS = [
                     description="Relative directory path (use '.' for project root).",
                 ),
             },
+        ),
+    ),
+    types.FunctionDeclaration(
+        name="search_files",
+        description=(
+            "Search for text or a regular expression across non-secret project files. "
+            "Use this to quickly locate symbols, functions, routes, or error messages."
+        ),
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "query": types.Schema(
+                    type=types.Type.STRING,
+                    description="Text or regex pattern to search for.",
+                ),
+                "dir_path": types.Schema(
+                    type=types.Type.STRING,
+                    description="Optional relative directory path to scope search (default '.').",
+                ),
+                "is_regex": types.Schema(
+                    type=types.Type.BOOLEAN,
+                    description="Set true to interpret query as a Python regular expression.",
+                ),
+                "case_sensitive": types.Schema(
+                    type=types.Type.BOOLEAN,
+                    description="Set true for case-sensitive matching (default false).",
+                ),
+                "max_results": types.Schema(
+                    type=types.Type.INTEGER,
+                    description="Maximum number of matching lines to return (default 50, max 100).",
+                ),
+            },
+            required=["query"],
         ),
     ),
     types.FunctionDeclaration(
@@ -83,7 +120,7 @@ TOOL_DECLARATIONS = [
         name="run_command",
         description=(
             "Request running an allowlisted verification command (git_status, git_diff, "
-            "pytest, npm_test, npm_build). Does NOT execute immediately; creates a pending "
+            "pytest, npm_test, npm_build, npm_lint). Does NOT execute immediately; creates a pending "
             "command request for human approval in the UI."
         ),
         parameters=types.Schema(
@@ -91,7 +128,7 @@ TOOL_DECLARATIONS = [
             properties={
                 "command_key": types.Schema(
                     type=types.Type.STRING,
-                    description="One of: git_status, git_diff, pytest, npm_test, npm_build",
+                    description="One of: git_status, git_diff, pytest, npm_test, npm_build, npm_lint",
                 ),
                 "reason": types.Schema(
                     type=types.Type.STRING,
@@ -148,6 +185,89 @@ def exec_list_files(project_root: Path, dir_path: str = ".") -> dict[str, Any]:
     return {"dir_path": rel.as_posix(), "items": items}
 
 
+def exec_search_files(
+    project_root: Path,
+    query: str,
+    dir_path: str = ".",
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    max_results: int = 50,
+) -> dict[str, Any]:
+    cleaned_query = (query or "").strip()
+    if not cleaned_query:
+        return {"error": "Search query cannot be empty."}
+
+    root = project_root.resolve(strict=False)
+    target, rel = _safe_target(root, dir_path or ".")
+    if not target.exists() or not target.is_dir():
+        return {"error": f"Directory not found: {dir_path}"}
+
+    limit = max(1, min(int(max_results or 50), MAX_SEARCH_RESULTS))
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        pattern = re.compile(cleaned_query if is_regex else re.escape(cleaned_query), flags)
+    except re.error as exc:
+        return {"error": f"Invalid regular expression: {exc}"}
+
+    matches: list[dict[str, Any]] = []
+    truncated = False
+
+    for current_dir, dirnames, filenames in os.walk(target, followlinks=False):
+        current_path = Path(current_dir)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if not is_ignored_part(d)
+            and not (current_path / d).is_symlink()
+            and (current_path / d).resolve(strict=False).is_relative_to(root)
+        )
+        for fname in sorted(filenames):
+            fpath = current_path / fname
+            if fpath.is_symlink() or is_secret_path(fpath) or fname.lower() == ".ds_store":
+                continue
+            try:
+                if not fpath.resolve(strict=False).is_relative_to(root):
+                    continue
+                if fpath.stat().st_size > MAX_FILE_SIZE_BYTES:
+                    continue
+                raw = fpath.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = raw.decode("utf-8", errors="replace")
+
+            rel_file = fpath.relative_to(root).as_posix()
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                if pattern.search(line):
+                    snippet = line.strip()
+                    if len(snippet) > MAX_SEARCH_LINE_CHARS:
+                        snippet = snippet[:MAX_SEARCH_LINE_CHARS] + "..."
+                    matches.append({
+                        "file_path": rel_file,
+                        "line": line_no,
+                        "text": snippet,
+                    })
+                    if len(matches) >= limit:
+                        truncated = True
+                        break
+            if truncated:
+                break
+        if truncated:
+            break
+
+    return {
+        "query": cleaned_query,
+        "dir_path": rel.as_posix(),
+        "total_matches": len(matches),
+        "truncated": truncated,
+        "matches": matches,
+    }
+
+
 def exec_read_file(
     project_root: Path,
     file_path: str,
@@ -162,10 +282,19 @@ def exec_read_file(
     if size > MAX_FILE_SIZE_BYTES:
         return {"error": f"File exceeds max size limit ({MAX_FILE_SIZE_BYTES} bytes)."}
 
+    raw_bytes = target.read_bytes()
+    if b"\x00" in raw_bytes[:8192]:
+        return {
+            "file_path": rel.as_posix(),
+            "kind": "binary",
+            "size": len(raw_bytes),
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "note": "Binary file metadata returned (content omitted).",
+        }
     try:
-        content = target.read_bytes().decode("utf-8")
+        content = raw_bytes.decode("utf-8")
     except UnicodeDecodeError:
-        return {"error": "Binary files are not supported."}
+        content = raw_bytes.decode("utf-8", errors="replace")
 
     lines = content.splitlines()
     total_lines = len(lines)
@@ -221,8 +350,8 @@ def exec_propose_edit(
         )
     )
     diff_text = "".join(diff_lines)
-    proposal_id = uuid.uuid4().hex[:12]
-    now = datetime.now(timezone.utc).isoformat()
+    proposal_id = new_id()
+    now = now_iso()
 
     with get_db() as conn:
         conn.execute(
@@ -253,8 +382,8 @@ def exec_run_command(
         raise CommandNotAllowedError(
             f"Command '{command_key}' is not allowed. Allowed keys: {allowed}."
         )
-    command_id = uuid.uuid4().hex[:12]
-    now = datetime.now(timezone.utc).isoformat()
+    command_id = new_id()
+    now = now_iso()
     with get_db() as conn:
         conn.execute(
             """
@@ -282,6 +411,15 @@ def dispatch_tool(
     try:
         if name == "list_files":
             return exec_list_files(project_root, args.get("dir_path", "."))
+        if name == "search_files":
+            return exec_search_files(
+                project_root,
+                args["query"],
+                dir_path=args.get("dir_path", "."),
+                is_regex=bool(args.get("is_regex", False)),
+                case_sensitive=bool(args.get("case_sensitive", False)),
+                max_results=int(args.get("max_results", 50)),
+            )
         if name == "read_file":
             return exec_read_file(
                 project_root,
