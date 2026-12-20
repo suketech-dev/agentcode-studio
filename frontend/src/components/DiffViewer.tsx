@@ -5,7 +5,10 @@ import {
   ChevronRight,
   ChevronUp,
   ClipboardCopy,
+  Code2,
+  Columns2,
   Copy,
+  Eye,
   Paperclip,
   Pencil,
   Play,
@@ -24,6 +27,8 @@ import {
   tokenizeLine,
   type HighlightLanguage,
 } from "../utils/syntaxHighlight";
+import { getPreviewKind } from "../utils/previewKind";
+import { LivePreview } from "./LivePreview";
 import { MediaPreview } from "./MediaPreview";
 
 interface DiffViewerProps {
@@ -168,6 +173,7 @@ export function DiffViewer({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const [viewMode, setViewMode] = useState<"code" | "split" | "preview">("code");
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -182,6 +188,11 @@ export function DiffViewer({
     () => detectLanguage(activeProposal?.file_path || activeFile?.path || ""),
     [activeFile?.path, activeProposal?.file_path],
   );
+  const previewKind = useMemo(
+    () => (activeFile && !activeProposal ? getPreviewKind(activeFile.path) : null),
+    [activeFile, activeProposal],
+  );
+  const effectiveViewMode = previewKind ? viewMode : "code";
 
   const fileContent = activeFile?.content ?? "";
   const codeLines = useMemo(
@@ -587,10 +598,42 @@ export function DiffViewer({
           )}
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          <span className="hidden sm:inline text-xs text-[var(--text-muted)] pr-1.5 tabular-nums">
+          <span className="hidden xl:inline text-xs text-[var(--text-muted)] pr-1.5 tabular-nums">
             {activeFile.total_lines} lines · {formatBytes(activeFile.size)}
           </span>
-          {!editing && (
+          {previewKind && (
+            <div
+              role="tablist"
+              aria-label="View mode"
+              className="flex items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-0.5 mr-1"
+            >
+              {(
+                [
+                  { id: "code", icon: Code2, label: "Code" },
+                  { id: "split", icon: Columns2, label: "Split" },
+                  { id: "preview", icon: Eye, label: "Preview" },
+                ] as const
+              ).map(({ id, icon: Icon, label }) => (
+                <button
+                  key={id}
+                  role="tab"
+                  type="button"
+                  aria-selected={effectiveViewMode === id}
+                  onClick={() => setViewMode(id)}
+                  title={`${label} view`}
+                  className={`flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors ${
+                    effectiveViewMode === id
+                      ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">{label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          {!editing && effectiveViewMode !== "preview" && (
             <>
               <button
                 type="button"
@@ -665,7 +708,7 @@ export function DiffViewer({
         </div>
       </div>
 
-      {!editing && searchOpen && (
+      {!editing && effectiveViewMode !== "preview" && searchOpen && (
         <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-panel)] px-5 py-2">
           <div className="flex flex-1 items-center gap-2 min-w-0">
             <Search className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
@@ -738,52 +781,71 @@ export function DiffViewer({
         </div>
       )}
 
-      {editing ? (
-        <textarea
-          value={draft}
-          onChange={(e) => setEditState({ key: fileKey, draft: e.target.value })}
-          onKeyDown={handleEditorKeyDown}
-          spellCheck={false}
-          aria-label={`Edit ${activeFile.path}`}
-          className="flex-1 w-full resize-none bg-[var(--bg-code)] p-5 font-mono text-[13.5px] leading-6 text-[var(--text-primary)] outline-none"
-        />
-      ) : (
-        <div className="flex-1 overflow-auto bg-[var(--bg-code)] py-3 font-mono text-[13.5px] leading-6">
-          {codeLines.map((line, i) => {
-            const isMatchedLine = queryLower !== "" && line.toLowerCase().includes(queryLower);
-            const isCurrentMatch = i === activeMatchedLine;
-            return (
-              <div
-                key={i}
-                ref={(el) => {
-                  if (el) lineRefs.current.set(i, el);
-                  else lineRefs.current.delete(i);
-                }}
-                style={
-                  isCurrentMatch
-                    ? { backgroundColor: "var(--accent-soft)" }
-                    : undefined
-                }
-                className={`flex px-4 transition-colors hover:bg-[var(--bg-hover)] ${
-                  wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre"
-                }`}
-              >
-                <span className="w-11 shrink-0 select-none border-r border-[var(--border-subtle)] pr-3 mr-4 text-right text-xs leading-6 text-[var(--text-muted)] tabular-nums">
-                  {i + 1}
-                </span>
-                <span className="min-w-0 flex-1 text-[var(--text-primary)]">
-                  <HighlightedCodeLine
-                    line={line}
-                    lang={langMeta.id}
-                    queryLower={isMatchedLine ? queryLower : ""}
-                    isCurrentMatchLine={isCurrentMatch}
-                  />
-                </span>
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {effectiveViewMode !== "preview" && (
+          <div
+            className={`flex flex-1 min-w-0 flex-col overflow-hidden ${
+              effectiveViewMode === "split" ? "border-r border-[var(--border-subtle)]" : ""
+            }`}
+          >
+            {editing ? (
+              <textarea
+                value={draft}
+                onChange={(e) => setEditState({ key: fileKey, draft: e.target.value })}
+                onKeyDown={handleEditorKeyDown}
+                spellCheck={false}
+                aria-label={`Edit ${activeFile.path}`}
+                className="flex-1 w-full resize-none bg-[var(--bg-code)] p-5 font-mono text-[13.5px] leading-6 text-[var(--text-primary)] outline-none"
+              />
+            ) : (
+              <div className="flex-1 overflow-auto bg-[var(--bg-code)] py-3 font-mono text-[13.5px] leading-6">
+                {codeLines.map((line, i) => {
+                  const isMatchedLine = queryLower !== "" && line.toLowerCase().includes(queryLower);
+                  const isCurrentMatch = i === activeMatchedLine;
+                  return (
+                    <div
+                      key={i}
+                      ref={(el) => {
+                        if (el) lineRefs.current.set(i, el);
+                        else lineRefs.current.delete(i);
+                      }}
+                      style={
+                        isCurrentMatch
+                          ? { backgroundColor: "var(--accent-soft)" }
+                          : undefined
+                      }
+                      className={`flex px-4 transition-colors hover:bg-[var(--bg-hover)] ${
+                        wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre"
+                      }`}
+                    >
+                      <span className="w-11 shrink-0 select-none border-r border-[var(--border-subtle)] pr-3 mr-4 text-right text-xs leading-6 text-[var(--text-muted)] tabular-nums">
+                        {i + 1}
+                      </span>
+                      <span className="min-w-0 flex-1 text-[var(--text-primary)]">
+                        <HighlightedCodeLine
+                          line={line}
+                          lang={langMeta.id}
+                          queryLower={isMatchedLine ? queryLower : ""}
+                          isCurrentMatchLine={isCurrentMatch}
+                        />
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
-            );
-          })}
-        </div>
-      )}
+            )}
+          </div>
+        )}
+        {previewKind && effectiveViewMode !== "code" && (
+          <div className="flex flex-1 min-w-0 flex-col overflow-hidden">
+            <LivePreview
+              kind={previewKind}
+              content={editing ? draft : activeFile.content}
+              filePath={activeFile.path}
+            />
+          </div>
+        )}
+      </div>
     </div>
   );
 }
