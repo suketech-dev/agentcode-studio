@@ -45,6 +45,9 @@ MAX_PREVIEW_FILE_SIZE_BYTES = int(
     os.getenv("MAX_PREVIEW_FILE_SIZE_BYTES", str(10 * 1024 * 1024))
 )
 
+APP_ACCESS_TOKEN = os.getenv("APP_ACCESS_TOKEN", "").strip()
+APP_AUTH_USERNAME = os.getenv("APP_AUTH_USERNAME", "admin").strip() or "admin"
+
 _DEFAULT_ORIGINS = (
     "http://localhost:5173,"
     "http://127.0.0.1:5173,"

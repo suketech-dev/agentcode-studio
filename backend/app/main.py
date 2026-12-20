@@ -8,12 +8,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app import config
 from app.api.chat import router as chat_router
 from app.api.commands import router as commands_router
 from app.api.projects import router as projects_router
 from app.api.proposals import router as proposals_router
 from app.config import ALLOWED_ORIGINS, DEFAULT_MODEL, FRONTEND_DIST_DIR
 from app.db.database import get_db, init_db
+from app.security.auth_guard import PUBLIC_PATHS, is_request_authorized
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -24,10 +26,22 @@ logger = logging.getLogger("gemini_workspace")
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
+def _apply_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    return response
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
-    logger.info("Agentcode Studio API started (default_model=%s)", DEFAULT_MODEL)
+    auth_mode = "enabled" if config.APP_ACCESS_TOKEN else "disabled"
+    logger.info(
+        "Agentcode Studio API started (default_model=%s, auth=%s)",
+        DEFAULT_MODEL,
+        auth_mode,
+    )
     yield
 
 
@@ -44,19 +58,31 @@ app.add_middleware(
 
 @app.middleware("http")
 async def security_headers_and_origin_guard(request: Request, call_next):
+    if request.method != "OPTIONS" and request.url.path not in PUBLIC_PATHS:
+        expected_token = config.APP_ACCESS_TOKEN
+        if expected_token and not is_request_authorized(
+            request.headers.get("authorization"),
+            expected_token,
+            config.APP_AUTH_USERNAME,
+        ):
+            unauthorized = JSONResponse(
+                status_code=401,
+                content={"detail": "Authentication required."},
+                headers={"WWW-Authenticate": 'Basic realm="Agentcode Studio", charset="UTF-8"'},
+            )
+            return _apply_security_headers(unauthorized)
+
     if request.method in MUTATING_METHODS and request.url.path.startswith("/api/"):
         origin = request.headers.get("origin")
-        if origin and origin not in ALLOWED_ORIGINS:
-            return JSONResponse(
+        if origin and origin not in config.ALLOWED_ORIGINS:
+            forbidden = JSONResponse(
                 status_code=403,
                 content={"detail": f"Origin '{origin}' is not allowed."},
             )
+            return _apply_security_headers(forbidden)
 
     response = await call_next(request)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
-    response.headers.setdefault("Referrer-Policy", "same-origin")
-    return response
+    return _apply_security_headers(response)
 
 
 app.include_router(projects_router)
@@ -78,6 +104,7 @@ def health_check() -> dict[str, Any]:
         "db": "ok" if db_ok else "error",
         "api_key_configured": bool(os.getenv("GEMINI_API_KEY")),
         "default_model": DEFAULT_MODEL,
+        "auth_enabled": bool(config.APP_ACCESS_TOKEN),
         "version": app.version,
     }
 
