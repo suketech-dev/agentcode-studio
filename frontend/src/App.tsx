@@ -48,6 +48,7 @@ export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   const [tree, setTree] = useState<TreeNode[]>([]);
+  const [gitStatus, setGitStatus] = useState<Record<string, string>>({});
   const [showSidebar, setShowSidebar] = useState(true);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [activeFile, setActiveFile] = useState<FileContent | null>(null);
@@ -227,12 +228,14 @@ export default function App() {
       if (activeProjectDefaultModel) setModel(activeProjectDefaultModel);
 
       try {
-        const [treeRes, sessList] = await Promise.all([
+        const [treeRes, sessList, gitRes] = await Promise.all([
           api.getTree(activeProjectId),
           api.listSessions(activeProjectId),
+          api.getGitStatus(activeProjectId).catch(() => ({ is_git_repo: false, files: {} })),
         ]);
         if (cancelled) return;
         setTree(treeRes.tree);
+        setGitStatus(gitRes.files);
         if (sessList.length > 0) {
           setSessions(sessList);
           setSession(sessList[0]);
@@ -548,6 +551,7 @@ export default function App() {
       setActiveProject(remaining[0] ?? null);
       if (remaining.length === 0) {
         setTree([]);
+        setGitStatus({});
         setSessions([]);
         setSession(null);
         setMessages([]);
@@ -573,6 +577,7 @@ export default function App() {
     const saved = await api.saveFile(activeProject.id, filePath, content, expectedSha);
     setActiveFile(saved);
     upsertOpenFile(saved);
+    void api.getGitStatus(activeProject.id).then((g) => setGitStatus(g.files)).catch(() => {});
     showToast(`Saved ${filePath}`, "success");
   };
 
@@ -751,6 +756,7 @@ export default function App() {
               nodes={tree}
               selectedPath={selectedPath}
               contextFiles={contextFiles}
+              gitStatus={gitStatus}
               onSelectFile={(p) => void handleSelectFile(p)}
               onToggleContext={handleToggleContext}
             />
@@ -844,6 +850,12 @@ export default function App() {
             onOpenProposal={(p) => setActiveProposal(p)}
             onApproveCommand={(id) => void handleCommandAction("approve", id)}
             onRejectCommand={(id) => void handleCommandAction("reject", id)}
+            onFixWithAI={(cmd) => {
+              const tailErr = (cmd.stderr || cmd.stdout || "").slice(-1800);
+              const prompt = `Command \`${cmd.command_key}\` failed with exit code ${cmd.exit_code}. Please diagnose and propose a fix:\n\n\`\`\`\n${tailErr}\n\`\`\``;
+              setPanelTab("chat");
+              handleSend(prompt);
+            }}
             onClearContext={() => setContextFiles([])}
           />
         </section>

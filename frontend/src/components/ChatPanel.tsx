@@ -7,6 +7,7 @@ import {
   Terminal,
   Wrench,
   X,
+  Sparkles,
 } from "lucide-react";
 import type { CommandRequest, Message, Proposal, ToolActivity } from "../types/workspace";
 import { getStatusBadgeStyle } from "../utils/statusStyles";
@@ -34,6 +35,7 @@ interface ChatPanelProps {
   onOpenProposal: (proposal: Proposal) => void;
   onApproveCommand: (commandId: string) => void;
   onRejectCommand: (commandId: string) => void;
+  onFixWithAI?: (command: CommandRequest) => void;
   onClearContext: () => void;
 }
 
@@ -74,6 +76,7 @@ export function ChatPanel({
   onOpenProposal,
   onApproveCommand,
   onRejectCommand,
+  onFixWithAI,
   onClearContext,
 }: ChatPanelProps) {
   const [input, setInput] = useState("");
@@ -387,6 +390,20 @@ export function ChatPanel({
                           {c.stderr}
                         </pre>
                       )}
+                      {onFixWithAI &&
+                        c.exit_code !== null &&
+                        c.exit_code !== undefined &&
+                        c.exit_code !== 0 && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => onFixWithAI(c)}
+                            className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          >
+                            <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                            Fix with AI
+                          </button>
+                        )}
                     </div>
                   )}
                 </div>

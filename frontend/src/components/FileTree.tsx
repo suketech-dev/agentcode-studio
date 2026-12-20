@@ -19,9 +19,18 @@ interface FileTreeProps {
   nodes: TreeNode[];
   selectedPath: string | null;
   contextFiles: string[];
+  gitStatus?: Record<string, string>;
   onSelectFile: (path: string) => void;
   onToggleContext: (path: string) => void;
 }
+
+const GIT_BADGE_STYLE: Record<string, { label: string; cls: string }> = {
+  M: { label: "Modified", cls: "text-amber-400" },
+  U: { label: "Untracked", cls: "text-emerald-400" },
+  A: { label: "Added", cls: "text-emerald-400" },
+  D: { label: "Deleted", cls: "text-rose-400" },
+  R: { label: "Renamed", cls: "text-sky-400" },
+};
 
 function getFileIcon(filename: string) {
   const lower = filename.toLowerCase();
@@ -80,6 +89,7 @@ function TreeItem({
   depth,
   selectedPath,
   contextFiles,
+  gitStatus,
   forceOpen,
   onSelectFile,
   onToggleContext,
@@ -88,6 +98,7 @@ function TreeItem({
   depth: number;
   selectedPath: string | null;
   contextFiles: string[];
+  gitStatus: Record<string, string>;
   forceOpen: boolean;
   onSelectFile: (path: string) => void;
   onToggleContext: (path: string) => void;
@@ -97,6 +108,8 @@ function TreeItem({
   const isDir = node.type === "dir";
   const isSelected = selectedPath === node.path;
   const inContext = contextFiles.includes(node.path);
+  const gitCode = !isDir ? gitStatus[node.path] : undefined;
+  const gitBadge = gitCode ? GIT_BADGE_STYLE[gitCode] : undefined;
 
   return (
     <div role="treeitem" aria-expanded={isDir ? isOpen : undefined} aria-selected={isSelected}>
@@ -146,7 +159,16 @@ function TreeItem({
               }`}
             />
             {getFileIcon(node.name)}
-            <span className="truncate">{node.name}</span>
+            <span className="min-w-0 flex-1 truncate">{node.name}</span>
+            {gitBadge && (
+              <span
+                title={gitBadge.label}
+                aria-label={gitBadge.label}
+                className={`ml-1 shrink-0 font-mono text-[11px] font-semibold ${gitBadge.cls}`}
+              >
+                {gitCode}
+              </span>
+            )}
           </>
         )}
       </div>
@@ -159,6 +181,7 @@ function TreeItem({
               depth={depth + 1}
               selectedPath={selectedPath}
               contextFiles={contextFiles}
+              gitStatus={gitStatus}
               forceOpen={forceOpen}
               onSelectFile={onSelectFile}
               onToggleContext={onToggleContext}
@@ -174,6 +197,7 @@ export function FileTree({
   nodes,
   selectedPath,
   contextFiles,
+  gitStatus = {},
   onSelectFile,
   onToggleContext,
 }: FileTreeProps) {
@@ -226,6 +250,7 @@ export function FileTree({
               depth={0}
               selectedPath={selectedPath}
               contextFiles={contextFiles}
+              gitStatus={gitStatus}
               forceOpen={isFiltering}
               onSelectFile={onSelectFile}
               onToggleContext={onToggleContext}

@@ -1,6 +1,7 @@
 import type {
   CommandRequest,
   FileContent,
+  GitStatusResponse,
   HealthStatus,
   Message,
   ModelsResponse,
@@ -84,6 +85,8 @@ export const api = {
     request<{ project_id: string; root_path: string; tree: TreeNode[] }>(
       `/api/projects/${projectId}/tree`
     ),
+  getGitStatus: (projectId: string) =>
+    request<GitStatusResponse>(`/api/projects/${projectId}/git-status`),
   searchProject: (projectId: string, q: string, caseSensitive = false, limit = 80) =>
     request<ProjectSearchResponse>(
       `/api/projects/${projectId}/search?q=${encodeURIComponent(q)}&case_sensitive=${String(caseSensitive)}&limit=${limit}`

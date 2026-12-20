@@ -98,3 +98,8 @@ export interface ProjectSearchResponse {
   total: number;
   truncated: boolean;
 }
+
+export interface GitStatusResponse {
+  is_git_repo: boolean;
+  files: Record<string, string>;
+}

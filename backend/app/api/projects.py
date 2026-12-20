@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.config import DEFAULT_MODEL, MAX_FILE_SIZE_BYTES, MAX_PREVIEW_FILE_SIZE_BYTES
 from app.db.database import get_db
+from app.security.secret_guard import is_secret_path
 from app.services.file_service import build_tree, detect_file_kind, safe_content_disposition, search_project_files
 from app.utils import new_id, now_iso, resolve_project_target
 
@@ -358,3 +359,48 @@ def search_project(
         "total": len(matches),
         "truncated": truncated,
     }
+
+
+@router.get("/{project_id}/git-status")
+def get_project_git_status(project_id: str) -> dict[str, Any]:
+    row = _get_project_or_404(project_id)
+    root = Path(row["root_path"]).expanduser().resolve(strict=False)
+    if not root.exists() or not root.is_dir():
+        raise HTTPException(status_code=404, detail="Project directory not found on disk.")
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain=v1"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            shell=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return {"is_git_repo": False, "files": {}}
+
+    if proc.returncode != 0:
+        return {"is_git_repo": False, "files": {}}
+
+    files: dict[str, str] = {}
+    for line in (proc.stdout or "").splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2]
+        raw_path = line[3:].strip()
+        if " -> " in raw_path:
+            raw_path = raw_path.split(" -> ", 1)[1].strip()
+        rel = raw_path.strip('"')
+        if not rel or is_secret_path(root / rel):
+            continue
+        if code == "??":
+            files[rel] = "U"
+        elif "D" in code:
+            files[rel] = "D"
+        elif "A" in code:
+            files[rel] = "A"
+        elif "R" in code:
+            files[rel] = "R"
+        else:
+            files[rel] = "M"
+    return {"is_git_repo": True, "files": files}
