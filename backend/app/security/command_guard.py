@@ -4,6 +4,7 @@ COMMAND_ALLOWLIST: dict[str, list[str]] = {
     "git_status": ["git", "status", "--short"],
     "git_diff": ["git", "diff"],
     "pytest": ["python3", "-m", "pytest", "-v"],
+    "npm_install": ["npm", "install"],
     "npm_test": ["npm", "test"],
     "npm_build": ["npm", "run", "build"],
     "npm_lint": ["npm", "run", "lint"],

@@ -420,7 +420,15 @@ export function ChatPanel({
                 No command requests in this session yet.
               </div>
             ) : (
-              commands.map((c) => (
+              commands.map((c) => {
+                const isFailed =
+                  c.status === "executed" &&
+                  c.exit_code !== null &&
+                  c.exit_code !== undefined &&
+                  c.exit_code !== 0;
+                const badgeStatus = isFailed ? "failed" : c.status;
+                const badgeLabel = isFailed ? "failed" : c.status;
+                return (
                 <div
                   key={c.id}
                   className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 text-sm"
@@ -433,10 +441,10 @@ export function ChatPanel({
                       </span>
                     </div>
                     <span
-                      style={getStatusBadgeStyle(c.status)}
+                      style={getStatusBadgeStyle(badgeStatus)}
                       className="shrink-0 rounded-full border px-2 py-0.5 text-xs font-medium capitalize"
                     >
-                      {c.status}
+                      {badgeLabel}
                       {c.status === "executed" && c.exit_code !== null && c.exit_code !== undefined
                         ? ` (${c.exit_code})`
                         : ""}
@@ -499,7 +507,8 @@ export function ChatPanel({
                     </div>
                   )}
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         )}

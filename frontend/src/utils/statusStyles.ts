@@ -16,6 +16,7 @@ export function getStatusBadgeStyle(status: string): CSSProperties {
         borderColor: "var(--success-border)",
       };
     case "rejected":
+    case "failed":
       return {
         backgroundColor: "var(--danger-bg)",
         color: "var(--danger-text)",
