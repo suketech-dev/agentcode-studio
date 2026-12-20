@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.config import DEFAULT_MODEL, MAX_FILE_SIZE_BYTES, MAX_PREVIEW_FILE_SIZE_BYTES
 from app.db.database import get_db
-from app.services.file_service import build_tree, detect_file_kind, safe_content_disposition
+from app.services.file_service import build_tree, detect_file_kind, safe_content_disposition, search_project_files
 from app.utils import new_id, now_iso, resolve_project_target
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -328,3 +328,33 @@ def delete_project_file(
 
     target.unlink()
     return {"path": rel.as_posix(), "deleted": True}
+
+
+@router.get("/{project_id}/search")
+def search_project(
+    project_id: str,
+    q: str = Query(..., min_length=1, max_length=120),
+    case_sensitive: bool = Query(default=False),
+    limit: int = Query(default=80, ge=1, le=200),
+) -> dict[str, Any]:
+    row = _get_project_or_404(project_id)
+    root = Path(row["root_path"]).expanduser().resolve(strict=False)
+    if not root.exists() or not root.is_dir():
+        raise HTTPException(status_code=404, detail="Project directory not found on disk.")
+    trimmed = q.strip()
+    if not trimmed:
+        return {"project_id": project_id, "query": q, "matches": [], "total": 0, "truncated": False}
+    matches, truncated = search_project_files(
+        root,
+        trimmed,
+        case_sensitive=case_sensitive,
+        max_results=limit,
+        max_file_size=MAX_FILE_SIZE_BYTES,
+    )
+    return {
+        "project_id": project_id,
+        "query": trimmed,
+        "matches": matches,
+        "total": len(matches),
+        "truncated": truncated,
+    }

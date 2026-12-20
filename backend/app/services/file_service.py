@@ -73,3 +73,80 @@ def build_tree(root: Path, current: Path, depth: int = 0) -> list[dict[str, Any]
                 "size": size,
             })
     return nodes
+
+
+def search_project_files(
+    root: Path,
+    query: str,
+    *,
+    case_sensitive: bool = False,
+    max_results: int = 80,
+    max_file_size: int = 200 * 1024,
+) -> tuple[list[dict[str, Any]], bool]:
+    needle = query if case_sensitive else query.lower()
+    if not needle:
+        return [], False
+
+    matches: list[dict[str, Any]] = []
+    truncated = False
+
+    def _walk(current: Path, depth: int) -> None:
+        nonlocal truncated
+        if truncated or depth > MAX_TREE_DEPTH:
+            return
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        except OSError:
+            return
+
+        for entry in entries:
+            if truncated:
+                return
+            if not _is_safe_entry(root, entry):
+                continue
+            if entry.is_dir():
+                if is_ignored_part(entry.name):
+                    continue
+                _walk(entry, depth + 1)
+                continue
+
+            if entry.name.lower() == ".ds_store" or is_secret_path(entry):
+                continue
+            ext = entry.suffix.lower()
+            if ext in IMAGE_EXTS or ext == ".pdf":
+                continue
+            try:
+                if entry.stat().st_size > max_file_size:
+                    continue
+                raw = entry.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:8192]:
+                continue
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+
+            rel_path = entry.relative_to(root).as_posix()
+            for line_num, line_text in enumerate(text.splitlines(), start=1):
+                hay = line_text if case_sensitive else line_text.lower()
+                col = hay.find(needle)
+                if col == -1:
+                    continue
+                snippet = line_text.strip()
+                if len(snippet) > 220:
+                    start = max(0, col - 80)
+                    snippet = line_text[start : start + 220].strip()
+                matches.append({
+                    "path": rel_path,
+                    "line": line_num,
+                    "column": col + 1,
+                    "snippet": snippet,
+                })
+                if len(matches) >= max_results:
+                    truncated = True
+                    return
+
+    _walk(root.resolve(strict=False), 0)
+    return matches, truncated

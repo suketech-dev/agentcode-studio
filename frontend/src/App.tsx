@@ -4,6 +4,7 @@ import { api } from "./api/client";
 import { ChatPanel, type PanelTab } from "./components/ChatPanel";
 import { DiffViewer } from "./components/DiffViewer";
 import { EditorTabs } from "./components/EditorTabs";
+import { ProjectSearchModal } from "./components/ProjectSearchModal";
 import { FileTree } from "./components/FileTree";
 import { StatusBar } from "./components/StatusBar";
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
@@ -52,6 +53,8 @@ export default function App() {
   const [activeFile, setActiveFile] = useState<FileContent | null>(null);
   const [openFiles, setOpenFiles] = useState<FileContent[]>([]);
   const [dirtyPaths, setDirtyPaths] = useState<Set<string>>(() => new Set());
+  const [showProjectSearch, setShowProjectSearch] = useState(false);
+  const [jumpToLine, setJumpToLine] = useState<{ path: string; line: number; nonce: number } | null>(null);
   const [fileDirty, setFileDirty] = useState(false);
   const [contextFiles, setContextFiles] = useState<string[]>([]);
 
@@ -188,8 +191,18 @@ export default function App() {
         );
       }
     };
+    const onGlobalSearch = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setShowProjectSearch(true);
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onGlobalSearch);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onGlobalSearch);
+    };
   }, []);
 
   const activeProjectId = activeProject?.id ?? null;
@@ -789,6 +802,7 @@ export default function App() {
                   onQuickVerify={(key) => void handleQuickVerify(key)}
                   onDirtyChange={setFileDirty}
                   onDirtyPathsChange={setDirtyPaths}
+                  jumpToLine={jumpToLine}
                   onError={setError}
                 />
               </div>
@@ -843,6 +857,17 @@ export default function App() {
         model={model}
         theme={theme}
         onOpenTab={setPanelTab}
+      />
+
+      <ProjectSearchModal
+        open={showProjectSearch}
+        projectId={activeProject?.id ?? null}
+        onClose={() => setShowProjectSearch(false)}
+        onSelectMatch={(path, line) => {
+          void handleSelectFile(path).then(() => {
+            setJumpToLine({ path, line, nonce: Date.now() });
+          });
+        }}
       />
 
       {showProjectModal && (

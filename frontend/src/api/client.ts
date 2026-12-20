@@ -5,6 +5,7 @@ import type {
   Message,
   ModelsResponse,
   Project,
+  ProjectSearchResponse,
   Proposal,
   Session,
   TreeNode,
@@ -82,6 +83,10 @@ export const api = {
   getTree: (projectId: string) =>
     request<{ project_id: string; root_path: string; tree: TreeNode[] }>(
       `/api/projects/${projectId}/tree`
+    ),
+  searchProject: (projectId: string, q: string, caseSensitive = false, limit = 80) =>
+    request<ProjectSearchResponse>(
+      `/api/projects/${projectId}/search?q=${encodeURIComponent(q)}&case_sensitive=${String(caseSensitive)}&limit=${limit}`
     ),
   readFile: (projectId: string, path: string) =>
     request<FileContent>(

@@ -83,3 +83,18 @@ export interface ToolActivity {
   name: string;
   args: Record<string, unknown>;
 }
+
+export interface SearchMatch {
+  path: string;
+  line: number;
+  column: number;
+  snippet: string;
+}
+
+export interface ProjectSearchResponse {
+  project_id: string;
+  query: string;
+  matches: SearchMatch[];
+  total: number;
+  truncated: boolean;
+}

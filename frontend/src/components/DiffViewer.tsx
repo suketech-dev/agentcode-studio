@@ -46,6 +46,7 @@ interface DiffViewerProps {
   onQuickVerify?: (commandKey: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
   onDirtyPathsChange?: (paths: Set<string>) => void;
+  jumpToLine?: { path: string; line: number; nonce: number } | null;
   onError?: (message: string) => void;
   busy: boolean;
 }
@@ -164,6 +165,7 @@ export function DiffViewer({
   onQuickVerify,
   onDirtyChange,
   onDirtyPathsChange,
+  jumpToLine,
   onError,
   busy,
 }: DiffViewerProps) {
@@ -257,6 +259,15 @@ export function DiffViewer({
       el?.scrollIntoView({ block: "center", behavior: "smooth" });
     }
   }, [activeMatchedLine]);
+
+  useEffect(() => {
+    if (!jumpToLine || !activeFile || jumpToLine.path !== activeFile.path) return;
+    const targetIdx = jumpToLine.line - 1;
+    requestAnimationFrame(() => {
+      const el = lineRefs.current.get(targetIdx);
+      el?.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+  }, [activeFile, jumpToLine]);
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -950,7 +961,7 @@ export function DiffViewer({
               <div className="flex-1 overflow-auto bg-[var(--bg-code)] py-3 font-mono text-[13.5px] leading-6">
                 {codeLines.map((line, i) => {
                   const isMatchedLine = queryLower !== "" && line.toLowerCase().includes(queryLower);
-                  const isCurrentMatch = i === activeMatchedLine;
+                  const isCurrentMatch = i === activeMatchedLine || (jumpToLine !== null && jumpToLine !== undefined && jumpToLine.path === activeFile.path && jumpToLine.line - 1 === i);
                   return (
                     <div
                       key={i}
