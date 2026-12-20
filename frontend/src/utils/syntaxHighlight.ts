@@ -56,6 +56,10 @@ export function detectLanguage(filePath: string): LanguageMeta {
   return { id: "plain", label: ext ? ext.toUpperCase() : "TXT" };
 }
 
+const TS_PRIMITIVE_TYPES = new Set([
+  "string", "number", "boolean", "bigint", "symbol", "any", "unknown", "never", "object",
+]);
+
 const JS_TS_KEYWORDS = new Set([
   "import", "export", "from", "default", "const", "let", "var", "function",
   "return", "if", "else", "for", "while", "do", "switch", "case", "break",
@@ -114,7 +118,7 @@ function classifyToken(token: string, lang: HighlightLanguage): TokenType {
     if (token.startsWith('"') || token.startsWith("'") || token.startsWith("`")) return "string";
     if (/^\d/.test(token)) return "number";
     if (JS_TS_KEYWORDS.has(token)) return "keyword";
-    if (/^[A-Z]/.test(token)) return "type";
+    if (TS_PRIMITIVE_TYPES.has(token) || /^[A-Z]/.test(token)) return "type";
     return "plain";
   }
 

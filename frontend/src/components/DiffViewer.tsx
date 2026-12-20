@@ -27,6 +27,7 @@ import {
   tokenizeLine,
   type HighlightLanguage,
 } from "../utils/syntaxHighlight";
+import { parseUnifiedDiffToSideBySide, type DiffCell } from "../utils/diffParser";
 import { getPreviewKind } from "../utils/previewKind";
 import { LivePreview } from "./LivePreview";
 import { MediaPreview } from "./MediaPreview";
@@ -44,6 +45,7 @@ interface DiffViewerProps {
   onDeleteFile?: (path: string) => Promise<void>;
   onQuickVerify?: (commandKey: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  onDirtyPathsChange?: (paths: Set<string>) => void;
   onError?: (message: string) => void;
   busy: boolean;
 }
@@ -161,11 +163,13 @@ export function DiffViewer({
   onDeleteFile,
   onQuickVerify,
   onDirtyChange,
+  onDirtyPathsChange,
   onError,
   busy,
 }: DiffViewerProps) {
   const fileKey = activeFile ? `${activeFile.path}:${activeFile.sha256}` : "";
-  const [editState, setEditState] = useState<{ key: string; draft: string } | null>(null);
+  const [draftsByKey, setDraftsByKey] = useState<Record<string, { path: string; draft: string; baseContent: string }>>({});
+  const [diffMode, setDiffMode] = useState<"unified" | "split">("unified");
   const [saving, setSaving] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -179,8 +183,9 @@ export function DiffViewer({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map());
 
-  const editing = editState !== null && editState.key === fileKey;
-  const draft = editing ? editState.draft : (activeFile?.content ?? "");
+  const currentEntry = fileKey ? draftsByKey[fileKey] : undefined;
+  const editing = currentEntry !== undefined;
+  const draft = editing ? currentEntry.draft : (activeFile?.content ?? "");
   const isDirty = editing && activeFile !== null && draft !== activeFile.content;
   const confirmingDelete = confirmDeleteKey === fileKey && fileKey !== "";
 
@@ -227,9 +232,24 @@ export function DiffViewer({
     return { adds, dels };
   }, [activeProposal]);
 
+  const proposalDiffText = activeProposal?.diff_text ?? "";
+  const sideBySideRows = useMemo(
+    () => (proposalDiffText ? parseUnifiedDiffToSideBySide(proposalDiffText) : []),
+    [proposalDiffText],
+  );
+
   useEffect(() => {
     onDirtyChange?.(isDirty);
   }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (!onDirtyPathsChange) return;
+    const dirty = new Set<string>();
+    for (const entry of Object.values(draftsByKey)) {
+      if (entry.draft !== entry.baseContent) dirty.add(entry.path);
+    }
+    onDirtyPathsChange(dirty);
+  }, [draftsByKey, onDirtyPathsChange]);
 
   useEffect(() => {
     if (activeMatchedLine >= 0) {
@@ -249,13 +269,17 @@ export function DiffViewer({
     setSaving(true);
     try {
       await onSaveFile(activeFile.path, draft, activeFile.sha256);
-      setEditState(null);
+      setDraftsByKey((prev) => {
+        const next = { ...prev };
+        delete next[fileKey];
+        return next;
+      });
     } catch (err) {
       onError?.(err instanceof Error ? err.message : "Failed to save file");
     } finally {
       setSaving(false);
     }
-  }, [activeFile, draft, isDirty, onError, onSaveFile, saving]);
+  }, [activeFile, draft, fileKey, isDirty, onError, onSaveFile, saving]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -308,7 +332,11 @@ export function DiffViewer({
     try {
       await onDeleteFile(activeFile.path);
       setConfirmDeleteKey(null);
-      setEditState(null);
+      setDraftsByKey((prev) => {
+        const next = { ...prev };
+        delete next[fileKey];
+        return next;
+      });
     } catch (err) {
       onError?.(err instanceof Error ? err.message : "Failed to delete file");
     }
@@ -321,7 +349,12 @@ export function DiffViewer({
     const start = target.selectionStart;
     const end = target.selectionEnd;
     const next = `${draft.slice(0, start)}  ${draft.slice(end)}`;
-    setEditState({ key: fileKey, draft: next });
+    if (activeFile) {
+      setDraftsByKey((prev) => ({
+        ...prev,
+        [fileKey]: { path: activeFile.path, draft: next, baseContent: activeFile.content },
+      }));
+    }
     requestAnimationFrame(() => {
       target.selectionStart = start + 2;
       target.selectionEnd = start + 2;
@@ -357,6 +390,28 @@ export function DiffViewer({
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            <div
+              role="tablist"
+              aria-label="Diff layout"
+              className="flex items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-0.5"
+            >
+              {(["unified", "split"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  role="tab"
+                  type="button"
+                  aria-selected={diffMode === mode}
+                  onClick={() => setDiffMode(mode)}
+                  className={`h-7 rounded-md px-2 text-xs font-medium capitalize transition-colors ${
+                    diffMode === mode
+                      ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               onClick={() => setWrapLines((v) => !v)}
@@ -427,7 +482,77 @@ export function DiffViewer({
         )}
 
         <div className="flex-1 overflow-auto bg-[var(--bg-code)] py-3 font-mono text-[13.5px] leading-6">
-          {lines.map((line, i) => {
+          {diffMode === "split" ? (
+            <div className="min-w-full">
+              {sideBySideRows.map((row, idx) => {
+                if (row.isHunk || row.isMeta) {
+                  return (
+                    <div
+                      key={idx}
+                      style={
+                        row.isHunk
+                          ? { backgroundColor: "var(--diff-hunk-bg)", color: "var(--diff-hunk-text)" }
+                          : { color: "var(--text-muted)" }
+                      }
+                      className="px-4 py-0.5 text-xs whitespace-pre"
+                    >
+                      {row.hunkText}
+                    </div>
+                  );
+                }
+                const renderCell = (cell: DiffCell | undefined, side: "left" | "right") => {
+                  if (!cell || cell.kind === "empty") {
+                    return (
+                      <div
+                        className={`flex flex-1 min-w-0 px-3 opacity-35 ${
+                          side === "left" ? "border-r border-[var(--border-subtle)]" : ""
+                        }`}
+                      >
+                        <span className="w-10 shrink-0 select-none pr-2 text-right text-xs leading-6" />
+                        <span className="flex-1"> </span>
+                      </div>
+                    );
+                  }
+                  const style: React.CSSProperties =
+                    cell.kind === "add"
+                      ? { backgroundColor: "var(--diff-add-bg)", color: "var(--diff-add-text)" }
+                      : cell.kind === "del"
+                        ? { backgroundColor: "var(--diff-del-bg)", color: "var(--diff-del-text)" }
+                        : { color: "var(--text-secondary)" };
+                  return (
+                    <div
+                      style={style}
+                      className={`flex flex-1 min-w-0 px-3 ${
+                        side === "left" ? "border-r border-[var(--border-subtle)]" : ""
+                      } ${wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre overflow-x-hidden"}`}
+                    >
+                      <span className="w-10 shrink-0 select-none pr-2 mr-2 border-r border-[var(--border-subtle)] text-right text-xs leading-6 tabular-nums opacity-60">
+                        {cell.lineNum ?? ""}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        {cell.kind === "context" ? (
+                          <HighlightedCodeLine
+                            line={cell.text || " "}
+                            lang={langMeta.id}
+                            queryLower=""
+                            isCurrentMatchLine={false}
+                          />
+                        ) : (
+                          cell.text || " "
+                        )}
+                      </span>
+                    </div>
+                  );
+                };
+                return (
+                  <div key={idx} className="grid grid-cols-2 min-w-0">
+                    {renderCell(row.left, "left")}
+                    {renderCell(row.right, "right")}
+                  </div>
+                );
+              })}
+            </div>
+          ) : lines.map((line, i) => {
             const isAdd = line.startsWith("+") && !line.startsWith("+++");
             const isDel = line.startsWith("-") && !line.startsWith("---");
             const isHunk = line.startsWith("@@");
@@ -679,7 +804,16 @@ export function DiffViewer({
           {!editing && contextToggleButton}
           {onSaveFile && !editing && (
             <button
-              onClick={() => setEditState({ key: fileKey, draft: activeFile.content })}
+              onClick={() =>
+                setDraftsByKey((prev) => ({
+                  ...prev,
+                  [fileKey]: {
+                    path: activeFile.path,
+                    draft: activeFile.content,
+                    baseContent: activeFile.content,
+                  },
+                }))
+              }
               className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
             >
               <Pencil className="h-3.5 w-3.5" /> Edit
@@ -697,7 +831,13 @@ export function DiffViewer({
               </button>
               <button
                 disabled={saving}
-                onClick={() => setEditState(null)}
+                onClick={() =>
+                  setDraftsByKey((prev) => {
+                    const next = { ...prev };
+                    delete next[fileKey];
+                    return next;
+                  })
+                }
                 className="flex h-8 items-center rounded-lg border border-[var(--border-strong)] px-3 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 Cancel
@@ -791,7 +931,16 @@ export function DiffViewer({
             {editing ? (
               <textarea
                 value={draft}
-                onChange={(e) => setEditState({ key: fileKey, draft: e.target.value })}
+                onChange={(e) =>
+                  setDraftsByKey((prev) => ({
+                    ...prev,
+                    [fileKey]: {
+                      path: activeFile.path,
+                      draft: e.target.value,
+                      baseContent: activeFile.content,
+                    },
+                  }))
+                }
                 onKeyDown={handleEditorKeyDown}
                 spellCheck={false}
                 aria-label={`Edit ${activeFile.path}`}

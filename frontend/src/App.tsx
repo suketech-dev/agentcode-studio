@@ -3,6 +3,7 @@ import { FilePlus, FolderOpen, X } from "lucide-react";
 import { api } from "./api/client";
 import { ChatPanel, type PanelTab } from "./components/ChatPanel";
 import { DiffViewer } from "./components/DiffViewer";
+import { EditorTabs } from "./components/EditorTabs";
 import { FileTree } from "./components/FileTree";
 import { StatusBar } from "./components/StatusBar";
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
@@ -49,6 +50,8 @@ export default function App() {
   const [showSidebar, setShowSidebar] = useState(true);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [activeFile, setActiveFile] = useState<FileContent | null>(null);
+  const [openFiles, setOpenFiles] = useState<FileContent[]>([]);
+  const [dirtyPaths, setDirtyPaths] = useState<Set<string>>(() => new Set());
   const [fileDirty, setFileDirty] = useState(false);
   const [contextFiles, setContextFiles] = useState<string[]>([]);
 
@@ -199,6 +202,8 @@ export default function App() {
       setError(null);
       setSelectedPath(null);
       setActiveFile(null);
+      setOpenFiles([]);
+      setDirtyPaths(new Set());
       setActiveProposal(null);
       setFileDirty(false);
       setContextFiles([]);
@@ -384,16 +389,52 @@ export default function App() {
     }
   };
 
+  const upsertOpenFile = (file: FileContent) => {
+    setOpenFiles((prev) => {
+      const idx = prev.findIndex((f) => f.path === file.path);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = file;
+        return next;
+      }
+      return [...prev, file];
+    });
+  };
+
+  const handleCloseTab = (path: string) => {
+    if (dirtyPaths.has(path)) {
+      if (!window.confirm(`Discard unsaved changes in ${path}?`)) return;
+    }
+    setOpenFiles((prev) => {
+      const idx = prev.findIndex((f) => f.path === path);
+      const next = prev.filter((f) => f.path !== path);
+      if (selectedPath === path) {
+        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+        setSelectedPath(fallback?.path ?? null);
+        setActiveFile(fallback);
+      }
+      return next;
+    });
+  };
+
+  const handleCloseAllTabs = () => {
+    if (dirtyPaths.size > 0) {
+      if (!window.confirm("Some open tabs have unsaved changes. Close all anyway?")) return;
+    }
+    setOpenFiles([]);
+    setSelectedPath(null);
+    setActiveFile(null);
+  };
+
   const handleSelectFile = async (path: string) => {
     if (!activeProject) return;
-    if (fileDirty && selectedPath !== path) {
-      if (!window.confirm("You have unsaved edits. Discard them and open another file?")) return;
-    }
+
     setSelectedPath(path);
     setActiveProposal(null);
     try {
       const file = await api.readFile(activeProject.id, path);
       setActiveFile(file);
+      upsertOpenFile(file);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to read file");
     }
@@ -416,6 +457,7 @@ export default function App() {
       setSelectedPath(created.path);
       setActiveProposal(null);
       setActiveFile(created);
+      upsertOpenFile(created);
       setShowNewFileModal(false);
       setNewFilePath("");
       showToast(`Created ${created.path}`, "success");
@@ -435,10 +477,15 @@ export default function App() {
       const treeRes = await api.getTree(activeProject.id);
       setTree(treeRes.tree);
       setContextFiles((prev) => prev.filter((p) => p !== filePath));
-      if (selectedPath === filePath) {
-        setSelectedPath(null);
-        setActiveFile(null);
-      }
+      setOpenFiles((prev) => {
+        const next = prev.filter((f) => f.path !== filePath);
+        if (selectedPath === filePath) {
+          const fallback = next[next.length - 1] ?? null;
+          setSelectedPath(fallback?.path ?? null);
+          setActiveFile(fallback);
+        }
+        return next;
+      });
       showToast(`Deleted ${filePath}`, "info");
     } finally {
       setBusy(false);
@@ -494,6 +541,8 @@ export default function App() {
         setProposals([]);
         setCommands([]);
         setActiveFile(null);
+        setOpenFiles([]);
+        setDirtyPaths(new Set());
         setActiveProposal(null);
       }
       setShowSettingsModal(false);
@@ -510,6 +559,7 @@ export default function App() {
     setError(null);
     const saved = await api.saveFile(activeProject.id, filePath, content, expectedSha);
     setActiveFile(saved);
+    upsertOpenFile(saved);
     showToast(`Saved ${filePath}`, "success");
   };
 
@@ -567,7 +617,9 @@ export default function App() {
         try {
           const file = await api.readFile(activeProject.id, selectedPath);
           setActiveFile(file);
+          upsertOpenFile(file);
         } catch {
+          setOpenFiles((prev) => prev.filter((f) => f.path !== selectedPath));
           setSelectedPath(null);
           setActiveFile(null);
         }
@@ -711,22 +763,36 @@ export default function App() {
               </button>
             </div>
           ) : (
-            <DiffViewer
-              projectId={activeProject.id}
-              activeFile={activeFile}
-              activeProposal={activeProposal}
-              inContext={activeFile ? contextFiles.includes(activeFile.path) : false}
-              onToggleContext={handleToggleContext}
-              busy={busy}
-              onApply={(id) => void handleProposalAction("apply", id)}
-              onReject={(id) => void handleProposalAction("reject", id)}
-              onRevert={(id) => void handleProposalAction("revert", id)}
-              onSaveFile={handleSaveFile}
-              onDeleteFile={handleDeleteFile}
-              onQuickVerify={(key) => void handleQuickVerify(key)}
-              onDirtyChange={setFileDirty}
-              onError={setError}
-            />
+            <div className="flex h-full flex-col overflow-hidden">
+              <EditorTabs
+                openFiles={openFiles}
+                activePath={selectedPath}
+                showingProposal={activeProposal !== null}
+                dirtyPaths={dirtyPaths}
+                onSelect={(p) => void handleSelectFile(p)}
+                onClose={handleCloseTab}
+                onCloseAll={handleCloseAllTabs}
+              />
+              <div className="flex-1 min-h-0 overflow-hidden">
+                <DiffViewer
+                  projectId={activeProject.id}
+                  activeFile={activeFile}
+                  activeProposal={activeProposal}
+                  inContext={activeFile ? contextFiles.includes(activeFile.path) : false}
+                  onToggleContext={handleToggleContext}
+                  busy={busy}
+                  onApply={(id) => void handleProposalAction("apply", id)}
+                  onReject={(id) => void handleProposalAction("reject", id)}
+                  onRevert={(id) => void handleProposalAction("revert", id)}
+                  onSaveFile={handleSaveFile}
+                  onDeleteFile={handleDeleteFile}
+                  onQuickVerify={(key) => void handleQuickVerify(key)}
+                  onDirtyChange={setFileDirty}
+                  onDirtyPathsChange={setDirtyPaths}
+                  onError={setError}
+                />
+              </div>
+            </div>
           )}
         </main>
 
